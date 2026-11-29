@@ -20,7 +20,7 @@ execute:
 
 # Introduction
 
-Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the completed sequential CPU benchmark and profiling experiments (Milestone 2.1). Subsequent parallel implementations and measurements will be added as the project progresses.
+Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the completed sequential CPU benchmark and profiling experiments (Milestone 2.1) and the CPU multithreading experiments (Milestone 2.2). Subsequent memory-management and GPU experiments will be added as the project progresses.
 
 The central objective is to distinguish the numerical efficiency of multigrid from the performance gains attributable to implementation improvements, CPU multithreading, and GPU acceleration. The original sequential solver is retained as a numerical and performance reference.
 
@@ -32,7 +32,7 @@ $$
 -\Delta u(x,y)=f(x,y),\qquad (x,y)\in(0,1)^2,
 $$
 
-with homogeneous Dirichlet boundary conditions. The benchmark uses $f(x,y)=1$, $N$ interior grid points in each coordinate direction, spacing $h=1/(N+1)$, and $N^2$ unknowns. The finite-difference operator is
+with homogeneous Dirichlet boundary conditions. The M2.1 complete-solve benchmark uses $f(x,y)=1$, $N$ interior grid points in each coordinate direction, spacing $h=1/(N+1)$, and $N^2$ unknowns. The finite-difference operator is
 
 $$
 (A_hu)_{i,j} = \frac{4u_{i,j}-u_{i-1,j}-u_{i+1,j}-u_{i,j-1}-u_{i,j+1}}{h^2}.
@@ -40,7 +40,7 @@ $$
 
 The matrix-free implementation uses red-black Gauss–Seidel relaxation, full-weighting restriction, bilinear prolongation, and recursive V-cycles. Each non-coarsest grid level uses two pre-smoothing and two post-smoothing sweeps. Each sweep consists of one red pass followed by one black pass. The coarsest grid has one interior unknown.
 
-For nested grids $N=2^k-1$, the coarse-grid dimension is $(N-1)/2$. The stopping criterion is the relative residual
+For nested grids $N=2^k-1$, the coarse-grid dimension is $(N-1)/2$. For complete solves, the stopping criterion is the relative residual
 
 $$
 \rho(u)=\frac{\lVert f-A_hu\rVert_2}{\lVert f\rVert_2}<10^{-8},
@@ -64,7 +64,7 @@ where the norms are Euclidean norms over the grid entries. The maximum number of
 | Arithmetic | Float64 |
 | Timing repetitions | 5 |
 
-The CPU, memory, GPU, and environment are the previously reported desktop configuration; the benchmark output confirms the Julia version and thread counts but does not independently identify the hardware. The GPU is not used in Milestone 2.1.
+The CPU, memory, GPU, and environment are the previously reported desktop configuration; the M2.1 benchmark output confirms the Julia version and thread counts but does not independently identify the hardware. The M2.2 CPU diagnostics independently confirm the processor model and logical CPU count visible to WSL. The GPU is not used in Milestone 2.1.
 
 ## Benchmark procedure
 
@@ -271,7 +271,7 @@ The reconstructed allocation rounds to 2727.737 MB, exactly matching the precisi
 
 Red-black Gauss–Seidel is a natural starting point because all points of a given color depend only on neighbors of the opposite color. Points of one color can therefore be updated concurrently, provided all red updates finish before the black pass begins and all black updates finish before the next sweep.
 
-The initial multithreaded experiment will preserve the original stencil and red-black ordering. Thread counts of 1, 2, 4, 8, 16, and 32 are proposed for the desktop CPU. All variants must satisfy the same relative residual tolerance and agree with the sequential solution within an appropriate floating-point tolerance. Threading overhead at coarse grid levels should also be investigated; a size-dependent threshold for parallel execution may be beneficial.
+The multithreaded experiments preserve the original stencil and red-black ordering. Thread counts of 1, 2, 4, 8, 16, and 32 were tested. The results, including investigation of coarse-grid scheduling overhead and size-dependent parallel execution, are documented in Milestone 2.2 below. Full-solve comparisons to the same relative residual tolerance remain necessary in the later comparative milestone.
 
 ## Amdahl's law
 
@@ -289,27 +289,268 @@ The GPU implementation will begin with custom CUDA.jl kernels for red and black 
 
 Float64 will be retained for the initial CPU/GPU comparison. Any Float32 experiment should be treated separately and evaluated against a precision-appropriate accuracy criterion. GPU timings will include appropriate device synchronization, warm-up, and a clear distinction between device-resident solve time and end-to-end time including transfers.
 
-# Revised Phase 2 roadmap
-
-| Milestone | Objective | Status |
-|:--|:--|:--|
-| M2.1 | Sequential CPU benchmark, statistical profiling, component measurements | Experiments complete; documentation and commit pending local verification |
-| M2.2 | Multithreaded red-black smoothing and thread scaling | Next |
-| M2.3 | In-place operations and preallocated multigrid workspace | Planned |
-| M2.4 | Custom CUDA kernels and component-level GPU validation | Planned |
-| M2.5 | Complete GPU-resident multigrid V-cycle | Planned |
-| M2.6 | Comparative numerical and performance analysis | Planned |
-| M2.7 | Final report and reproducibility review | Planned |
-
-For each implementation, the main comparison metrics will be the relative residual, number of V-cycles, numerical agreement with the reference solution, median solve time, median V-cycle time, and relevant allocation measurements. Speedup will be defined as the baseline sequential CPU median runtime divided by the median runtime of the comparison implementation on the same problem with equivalent accuracy requirements. Comparisons against an optimized sequential version will also help separate memory-management improvements from parallel speedup.
-
 # M2.1 conclusions
 
 The sequential reference solves a problem with approximately 4.19 million unknowns in a median of 0.889182 seconds and reaches a relative residual of approximately $4.10\times10^{-9}$ in seven V-cycles. Grid-independent convergence is observed across all six tested grids.
 
 Profiling identifies red-black smoothing as a substantial computational cost. Direct component measurements demonstrate that smoothing allocates no heap memory, whereas residual calculation, grid transfers, and solution correction allocate large temporary arrays. The full-solve allocation can be reconstructed from the individual V-cycle and convergence-check allocations to the precision of the reported benchmark.
 
-The next implementation milestone is CPU multithreading of red-black smoothing, preserving the sequential reference and its numerical validation. Memory optimization is a separate subsequent milestone to allow its effects to be distinguished from parallelization. No CPU multithreading or GPU speedups have been measured at this stage.
+At the conclusion of M2.1, CPU multithreading was the next implementation milestone. M2.2 subsequently measured parallel smoothing and V-cycle speedups while preserving the sequential reference. Memory optimization remains a separate milestone to distinguish its effects from parallelization. No GPU speedups have yet been measured.
+
+# Milestone 2.2: CPU multithreading
+
+## Parallel red-black Gauss–Seidel
+
+Solving the finite-difference equation for the central grid value gives the update
+
+$$
+u_{i,j}\leftarrow\frac{u_{i-1,j}+u_{i+1,j}+u_{i,j-1}+u_{i,j+1}+h^2 f_{i,j}}{4}.
+$$
+
+The parity of $i+j$ partitions the grid into two colors. Each of the four stencil neighbors has the opposite parity from the central point. Consequently, while updating one color, no update reads a value being written by another update of that same color. For the ordinary non-aliasing arrays used in these experiments, the updates within each pass are independent. The red pass must complete before the black pass starts; the black pass must complete before the next sweep or another operation that reads the solution.
+
+The original sequential smoother is retained in `redblack.jl`. The dynamic variant in `redblack_threaded.jl` adds `Threads.@threads` to the outer column loop for both colors. The static variant in `redblack_static.jl` adds the explicit `:static` scheduling option. The inner loop remains over the first index because Julia stores matrices in column-major order. All three implementations use the same arithmetic, stencil, grid indexing, and boundary treatment.
+
+```julia
+# Dynamic scheduling: original loop body retained
+Threads.@threads for j in 2:N+1
+    # Update points of the current color
+end
+
+# Static scheduling: same arithmetic, fixed thread assignment
+Threads.@threads :static for j in 2:N+1
+    # Update points of the current color
+end
+```
+
+In `multigrid.jl`, a keyword argument `smoother=redblack_step!` was added to `vcycle!`. Both pre- and post-smoothing call the selected function, and the same function is passed to each recursive V-cycle. Existing calls without the keyword continue to select the sequential smoother. Restriction, prolongation, residual calculation and solution correction were unchanged in this milestone.
+
+## Numerical verification
+
+The tests use seeded pseudorandom interior right-hand sides (`Random.seed!(42)`) and zero initial solutions including the boundary points. These are equivalence tests, separate from the constant-source convergence benchmark of M2.1.
+
+| Test | Grid dimensions $N$ | Procedure | Observed result |
+|:--|:--|:--|:--|
+| Dynamic smoother | 31, 63, 127, 255, 511 | 10 sweeps; 4 Julia threads | 5/5 exact array comparisons pass |
+| Dynamic V-cycle | 31, 63, 127, 255, 511 | 5 V-cycles; 4 Julia threads | 10/10 array and residual comparisons pass |
+| Adaptive V-cycle | 31, 63, 127, 255, 511, 1023, 2047 | Extended 5-cycle test; commands for 4, 8, 16, 32 threads | User reported zero maximum difference for all $N$ |
+
+For the dynamic V-cycle, the following relative residuals were identical for the sequential and threaded solutions after five cycles.
+
+| $N$ | Relative residual | Maximum absolute solution difference |
+|---:|---:|---:|
+| 31 | 8.644553067899565e-7 | 0.0 |
+| 63 | 9.168065940106754e-7 | 0.0 |
+| 127 | 9.289117966154758e-7 | 0.0 |
+| 255 | 9.288717638834639e-7 | 0.0 |
+| 511 | 9.277935412823434e-7 | 0.0 |
+
+The adaptive verification exercises static scheduling on grid sizes above the selected threshold. Full adaptive test logs and a separate static-only equivalence test log were not supplied. Exact agreement on these tests establishes numerical equivalence for the tested cases; it does not establish independent discretization accuracy or full-solve convergence to $10^{-8}$ for every implementation and configuration.
+
+## Initial thread-scaling experiment
+
+All M2.2 experiments used Julia 1.10.3 under WSL, with one BLAS thread for the numerical benchmarks. The CPU diagnostics report an AMD Ryzen 9 9950X, 16 physical cores, 32 logical processors, online CPU IDs 0–31 and an unrestricted guest CPU affinity mask (0–31). Julia reports 32 available logical processors. The `/proc/self/cgroup` output identifies cgroup v2, but no CPU quota was established from the available outputs. No explicit physical-core pinning was used in the supplied commands.
+
+The initial numerical scaling benchmarks used $N=63,127,255,511,1023,2047$, thread counts $t=1,2,4,8,16,32$, and 10 timing repetitions per operation. Each method was warmed up and the solution reset before timing. The source arrays were seeded random Float64 arrays. Measurements describe one smoothing sweep or one complete V-cycle, not an entire solve to the stopping tolerance. These initial runs used separate batches for dynamic and static scheduling.
+
+Initial dynamic scheduling improved smoothing at four and eight threads but yielded unexpectedly long runtimes at higher thread counts. At 32 threads the measured smoothing time was approximately 32–34 ms for every tested grid, even though the unknown count grew by more than three orders of magnitude. At 16 threads, several grids exhibited smoothing times near 8 ms. The initial V-cycle measurements also included implausibly large apparent speedups with one thread (for example, 2.610 at $N=255$). These anomalies motivated further diagnostics and a more controlled comparative benchmark.
+
+The initial largest-grid measurements are retained below as a record of the exploratory experiment, not the final baseline.
+
+| Threads | Dynamic smoothing (ms) | Static smoothing (ms) | Dynamic V-cycle (ms) | Static V-cycle (ms) |
+| :-- | ---: | ---: | ---: | ---: |
+| 1 | 11.717 | 12.576 | 111.245 | 124.842 |
+| 2 | 6.989 | 6.890 | 90.563 | 97.570 |
+| 4 | 3.786 | 3.514 | 79.160 | 76.641 |
+| 8 | 3.104 | 3.063 | 79.216 | 84.337 |
+| 16 | 6.029 | 2.177 | 372.844 | 94.286 |
+| 32 | 34.185 | 2.317 | 1393.370 | 116.763 |
+
+## Scheduling-overhead investigation
+
+An empty-loop benchmark (`benchmark_thread_overhead.jl`) measured the elapsed time of one `Threads.@threads` loop over 2047 iterations with `nothing` as the body. After warm-up, 100 repetitions were recorded for each thread count. The static variant (`benchmark_thread_overhead_static.jl`) changed only the scheduling option. These measurements include task scheduling and synchronization, but do not isolate a particular operating-system or runtime mechanism.
+
+| Threads | Dynamic median (ms) | Static median (ms) | Dynamic max (ms) | Static max (ms) |
+| :-- | ---: | ---: | ---: | ---: |
+| 1 | 0.000471 | 0.000494 | 0.003491 | 0.029828 |
+| 2 | 0.001024 | 0.001069 | 0.019450 | 0.013718 |
+| 4 | 0.001495 | 0.001115 | 0.073265 | 0.084505 |
+| 8 | 0.002641 | 0.003748 | 0.174107 | 0.186372 |
+| 16 | 0.010098 | 0.265217 | 3.650651 | 0.655327 |
+| 32 | 16.417682 | 0.544884 | 16.759238 | 0.833729 |
+
+![Median empty-loop overhead for dynamic and static scheduling (logarithmic vertical axis).](figures/m22_overhead.png){width=90%}
+
+At 32 threads the dynamic median was 16.417682 ms per loop, compared with 0.544884 ms for static scheduling: a factor of approximately 30.13, or a 96.68% reduction. Each red-black sweep requires two loop launches, so the estimated overhead for a 32-thread dynamic sweep is
+
+$$
+2(16.417682)=32.835364\ \text{ms}.
+$$
+
+This closely matches the 32–34 ms measured sweep times in the initial dynamic experiment. The empty-loop experiment therefore reproduces the anomalous delay without the Poisson stencil, supporting a scheduling-overhead explanation. At 16 threads, dynamic median overhead was only 0.010098 ms, but the maximum was 3.650651 ms. Static scheduling increased the median at 16 threads while reducing the observed maximum to 0.655327 ms. The exact source of the high-thread-count latency, including any contribution from WSL or host scheduling, remains unconfirmed.
+
+## Coarse-grid overhead and adaptive scheduling
+
+A V-cycle beginning on $N=2^k-1$ has $k-1$ non-coarsest grid levels. With two pre-smoothing and two post-smoothing sweeps, and two threaded loops per sweep, the fully threaded implementation launches $8(k-1)$ threaded loops per V-cycle. For $N=63$, there are five such levels, and hence 40 launches. The initial static V-cycle times can be compared with a simple additive overhead model:
+
+| Threads | Empty-loop median (ms) | Estimated overhead (ms) | Measured V-cycle (ms) |
+|---:|---:|---:|---:|
+| 16 | 0.265217 | 10.609 | 11.189 |
+| 32 | 0.544884 | 21.795 | 22.220 |
+
+The close agreement supports using sequential smoothing on coarse grids. This model is approximate: an empty loop and an actual stencil do not necessarily have the same scheduling cost, and medians of individual operations cannot generally be summed to obtain a median total.
+
+The adaptive smoother (`redblack_adaptive.jl`) selects sequential or static-threaded smoothing according to the current grid dimension and Julia thread count. Thresholds were chosen empirically from the exploratory measurements, not optimized over all possible values.
+
+| Julia threads | Minimum $N$ for static threading |
+|---:|---:|
+| 1 | Never |
+| 2 | 2047 |
+| 4 | 255 |
+| 8 | 255 |
+| 16 | 1023 |
+| 32 | 2047 |
+
+```julia
+function redblack_step_adaptive!(u, f, h)
+    N = size(f, 1)
+    p = Threads.nthreads()
+    threshold = if p == 1
+        typemax(Int)
+    elseif p <= 2
+        2047
+    elseif p <= 8
+        255
+    elseif p <= 16
+        1023
+    else
+        2047
+    end
+    if N >= threshold
+        redblack_step_static!(u, f, h)
+    else
+        redblack_step!(u, f, h)
+    end
+    return u
+end
+```
+
+For the largest grid ($N=2047$), there are ten smoothing levels and 80 fully threaded loop launches. With 16 threads, only $N=2047$ and $N=1023$ use the static smoother. The remaining eight smoothing levels use the sequential smoother, reducing the launch count from 80 to 16 (80% fewer). At 32 threads only the finest level is threaded, reducing the launch count to eight. These reductions are counts of launches, not percentage runtime reductions.
+
+## Controlled comparative benchmark
+
+The final experiment (`benchmark_adaptive.jl`) compares all four methods in the same Julia process for each thread count and grid size. Each method is warmed up, the order of execution rotates across 10 repetitions, and the solution is reset to zero before each timed operation. For V-cycle timing, `GC.gc()` is requested outside the timed region before each measurement. Garbage collection that occurs inside a timed call remains part of the runtime. Median and minimum elapsed times are retained. Smoothing and V-cycle timings are recorded separately.
+
+The new measurements reduce the obvious timing anomalies observed in the initial experiments; for example, the one-thread adaptive V-cycle, which uses only the sequential smoother, has speedups near unity at all six grid sizes. Timing variability remains, and the effect of forcing garbage collection outside the measured interval means these are controlled single-operation timings rather than sustained solver throughput.
+
+Define the within-process speedup for method $m$ with $t$ configured Julia threads by
+
+$$
+S_{t,m}^{\mathrm{local}}(N)=\frac{T_{t,\mathrm{seq}}(N)}{T_{t,m}(N)}.
+$$
+
+For comparisons across thread counts, use the common sequential reference measured in the one-thread process of the final experiment:
+
+$$
+S_{t,m}^{\mathrm{common}}(N)=\frac{T_{1,\mathrm{seq}}(N)}{T_{t,m}(N)},
+\qquad E_{t,m}=\frac{S_{t,m}^{\mathrm{common}}}{t}.
+$$
+
+Here $t$ is the configured Julia thread count, not a measurement of the number of simultaneously active physical cores. Efficiency is reported as $100E_{t,m}$ percent. Neither reference is taken from the earlier M2.1 component benchmark because the input and timing procedures differ.
+
+### Red-black smoothing
+
+| Threads | Sequential (ms) | Dynamic (ms) | Static (ms) | Adaptive (ms) |
+| :-- | ---: | ---: | ---: | ---: |
+| 1 | 8.424 | 11.266 | 11.652 | 8.438 |
+| 2 | 8.605 | 6.525 | 6.709 | 6.687 |
+| 4 | 8.526 | 4.307 | 4.384 | 4.297 |
+| 8 | 8.508 | 3.230 | 3.095 | 3.165 |
+| 16 | 8.545 | 5.045 | 1.907 | 1.911 |
+| 32 | 8.393 | 32.416 | 2.305 | 2.100 |
+
+![Final smoothing speedup at $N=2047$ relative to the common one-thread sequential reference.](figures/m22_smoothing.png){width=90%}
+
+The lowest observed median smoothing time at $N=2047$ was 1.906755 ms with 16 threads and static scheduling, compared with 8.545314 ms for the sequential method in the same process. This yields a within-process speedup of 4.482 and a common-baseline speedup of approximately 4.418. At 16 threads the adaptive method calls the same static smoother at this grid size; its slightly different measured median (1.911018 ms) reflects timing variability rather than a distinct computational algorithm. The 32-thread static and adaptive variants were slower in this experiment than the 16-thread variants. The results do not establish the effects of SMT independently because thread placement and host scheduling were not controlled.
+
+### Complete V-cycle
+
+| Threads | Sequential (ms) | Dynamic (ms) | Static (ms) | Adaptive (ms) |
+| :-- | ---: | ---: | ---: | ---: |
+| 1 | 101.106 | 115.267 | 116.069 | 100.707 |
+| 2 | 99.076 | 93.063 | 95.555 | 93.179 |
+| 4 | 103.083 | 85.536 | 86.127 | 85.965 |
+| 8 | 104.412 | 83.954 | 84.295 | 80.934 |
+| 16 | 100.998 | 369.372 | 100.012 | 76.655 |
+| 32 | 102.644 | 1383.239 | 121.217 | 80.367 |
+
+![Final median V-cycle times at $N=2047$ (logarithmic vertical axis). The dashed line is the common sequential reference.](figures/m22_vcycle.png){width=90%}
+
+The fastest observed median complete V-cycle is the 16-thread adaptive implementation at 76.655480 ms (minimum 74.566630 ms), compared with 100.997543 ms for the sequential implementation in the same process. The within-process speedup is 1.318, corresponding to a 24.10% runtime reduction. Fully static scheduling on all levels takes 100.012469 ms at 16 threads. The adaptive approach reduces that median by approximately 23.4% while leaving the numerical stencil unchanged.
+
+At 32 threads, the adaptive V-cycle takes 80.366771 ms, versus 1383.239206 ms for fully dynamic scheduling and 121.216815 ms for fully static scheduling. Adaptive scheduling avoids most of the high-thread-count scheduling overhead but does not make 32 threads faster than 16 threads in these measurements.
+
+### Common-baseline speedup and parallel efficiency
+
+The final one-thread sequential V-cycle median at $N=2047$ is 101.105899 ms. Using this fixed reference gives:
+
+| Threads | Adaptive (ms) | Speedup | Efficiency (%) |
+| :-- | ---: | ---: | ---: |
+| 1 | 100.707 | 1.004 | 100.40 |
+| 2 | 93.179 | 1.085 | 54.25 |
+| 4 | 85.965 | 1.176 | 29.40 |
+| 8 | 80.934 | 1.249 | 15.62 |
+| 16 | 76.655 | 1.319 | 8.24 |
+| 32 | 80.367 | 1.258 | 3.93 |
+
+The 16-thread adaptive V-cycle achieves approximately 1.319 speedup and 8.24% efficiency relative to the common baseline. Its efficiency is limited by the unchanged serial components, coarse-grid sequential execution and thread overhead. The one-thread adaptive implementation simply calls the sequential smoother; its measured speedup slightly above unity reflects timing variability, not acceleration from a second processor.
+
+### Dependence on grid size
+
+The table and figure use within-process speedups for adaptive V-cycles, so a value of one indicates parity with the sequential method measured in the same run.
+
+| N | 4 threads | 8 threads | 16 threads | 32 threads |
+| :-- | ---: | ---: | ---: | ---: |
+| 63 | 0.974 | 1.042 | 1.003 | 1.047 |
+| 127 | 1.051 | 1.016 | 0.999 | 1.007 |
+| 255 | 0.973 | 0.852 | 1.040 | 0.985 |
+| 511 | 1.018 | 0.986 | 1.016 | 1.002 |
+| 1023 | 1.100 | 1.104 | 1.074 | 1.007 |
+| 2047 | 1.199 | 1.290 | 1.318 | 1.277 |
+
+![Adaptive V-cycle speedup over the tested grid dimensions. The dashed line indicates break-even.](figures/m22_adaptive_grids.png){width=90%}
+
+Adaptive scheduling largely avoids the large slowdowns at small grid sizes. It is not uniformly faster than sequential: at $N=255$ with eight threads the median speedup is approximately 0.852. The thresholds should therefore be regarded as practical initial choices rather than optimal cutoffs. Larger grids show the clearest benefits, with the best measured adaptive V-cycle time at $N=2047$ achieved using 16 threads.
+
+## Amdahl's law and remaining limitations
+
+The difference between the best smoothing speedup (4.482 within process) and the best complete V-cycle speedup (1.318 within process) is consistent with Amdahl's law: accelerating one operation cannot accelerate the unchanged residual, restriction, prolongation, solution correction and allocation costs. The M2.1 profile identifies substantial time in these operations. Its sampling fractions are not exact timing fractions for the M2.2 experiment, so they cannot be used to establish a precise predicted speedup here.
+
+Important limitations of the current experiment are:
+
+- The underlying cause of the high-thread-count scheduling delay has not been established; the empty-loop benchmark demonstrates the delay and the impact of the scheduling option, not its root cause.
+- Adaptive thresholds were selected from preliminary measurements on this machine and may not generalize to other processors, schedulers, workloads or Julia versions.
+- Only smoothing is parallelized. The memory allocation and other serial operations identified in M2.1 remain unchanged.
+- The comparative results describe isolated sweeps and V-cycles on seeded random source arrays; they are not measured full-solve times for the constant-source problem or sustained throughput.
+- No raw timing replicates, statistical confidence intervals, CPU affinity experiments or hardware performance counters were supplied. The difference between close configurations should not be interpreted as statistically significant.
+
+## M2.2 conclusions
+
+The numerical tests show exact agreement for the tested dynamic and adaptive cases. The scheduling diagnostics explain why indiscriminate parallelization is ineffective on coarse grids, and static scheduling with grid-dependent activation avoids the extreme delays observed in fully dynamic V-cycles. The best final measured smoothing and V-cycle medians at $N=2047$ were 1.906755 ms (16-thread static) and 76.655480 ms (16-thread adaptive), respectively. These provide a pre-workspace-optimization CPU reference, not a final optimized CPU or GPU baseline. The next milestone, M2.3, will target in-place operations and preallocated workspaces, with numerical and performance verification against the preserved implementations.
+
+# Revised Phase 2 roadmap
+
+| Milestone | Objective | Status |
+|:--|:--|:--|
+| M2.1 | Sequential CPU benchmark, statistical profiling, component measurements | Experiments complete; commit status not verified |
+| M2.2 | Multithreaded red-black smoothing and thread scaling | Experiments and analysis complete; report render and commit pending local verification |
+| M2.3 | In-place operations and preallocated multigrid workspace | Next |
+| M2.4 | Custom CUDA kernels and component-level GPU validation | Planned |
+| M2.5 | Complete GPU-resident multigrid V-cycle | Planned |
+| M2.6 | Comparative numerical and performance analysis | Planned |
+| M2.7 | Final report and reproducibility review | Planned |
+
+For each implementation, the main comparison metrics will be the relative residual, number of V-cycles, numerical agreement with the reference solution, median solve time, median V-cycle time, and relevant allocation measurements. Speedup will be defined as the baseline sequential CPU median runtime divided by the median runtime of the comparison implementation on the same problem with equivalent accuracy requirements. Comparisons against an optimized sequential version will also help separate memory-management improvements from parallel speedup.
 
 # Reproducibility
 
@@ -329,6 +570,33 @@ For the tree-format profile, the final reporting statement in `profile_cpu.jl` i
 Profile.print(format=:tree, mincount=50, maxdepth=12)
 ```
 
+The M2.2 test and benchmark commands, run from `project/`, are:
+
+```bash
+julia --project=.. --threads=4 test_redblack_threaded.jl
+julia --project=.. --threads=4 test_vcycle_threaded.jl
+
+for t in 4 8 16 32; do
+    julia --project=.. --threads=$t test_vcycle_adaptive.jl
+done
+
+mkdir -p results
+for t in 1 2 4 8 16 32; do
+    julia --project=.. --threads=$t benchmark_threaded.jl \
+        | tee results/thread_scaling_${t}.txt
+    julia --project=.. --threads=$t benchmark_static.jl \
+        | tee results/thread_scaling_static_${t}.txt
+    julia --project=.. --threads=$t benchmark_thread_overhead.jl \
+        | tee results/thread_overhead_${t}.txt
+    julia --project=.. --threads=$t benchmark_thread_overhead_static.jl \
+        | tee results/thread_overhead_static_${t}.txt
+    julia --project=.. --threads=$t benchmark_adaptive.jl \
+        | tee results/thread_scaling_adaptive_${t}.txt
+done
+```
+
+The original experiments were executed in separate batches; the combined loop above is a convenient reproduction sequence, not the original ordering. The report figures are static PNGs in `docs/figures/`. The transcribed aggregate timing data underlying the M2.2 analysis are supplied in `docs/data/m22_initial_scaling.csv`, `m22_thread_overhead.csv` and `m22_comparative.csv`. The comparative CSV retains the medians, minima and both speedup definitions for all tested configurations; these are aggregate observations, not raw repetitions.
+
 To render this report from `project/` using Quarto:
 
 ```bash
@@ -337,4 +605,4 @@ quarto render docs/report_phase2.qmd --to html
 quarto render docs/report_phase2.qmd --to pdf
 ```
 
-All benchmark values in this report are transcribed from the November 29, 2026 terminal outputs. The report is intentionally static so rendering it does not trigger expensive benchmark runs. Raw timing replicates and machine-level hardware performance counters were not collected in this experiment; future measurements should preserve raw results when possible.
+The benchmark values in this report are transcribed or calculated from the November 29, 2026 terminal outputs. The report is intentionally static so rendering it does not trigger expensive benchmark runs. Raw timing replicates and machine-level hardware performance counters were not collected in this experiment; future measurements should preserve raw results when possible.

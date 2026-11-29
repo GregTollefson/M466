@@ -80,8 +80,12 @@ end
 # One recursive multigrid V-cycle
 # u includes boundary points
 # f contains interior source values
+# smoother selects sequential or threaded smoothing
 
-function vcycle!(u, f, h; nu1=2, nu2=2)
+function vcycle!(u, f, h;
+                 nu1=2,
+                 nu2=2,
+                 smoother=redblack_step!)
 
     N = size(f, 1)
 
@@ -95,7 +99,7 @@ function vcycle!(u, f, h; nu1=2, nu2=2)
 
     # 1. Pre-smoothing
     for k in 1:nu1
-        redblack_step!(u, f, h)
+        smoother(u, f, h)
     end
 
     # 2. Compute fine-grid residual
@@ -108,7 +112,10 @@ function vcycle!(u, f, h; nu1=2, nu2=2)
     Nc = size(rc, 1)
     ec = zeros(Float64, Nc+2, Nc+2)
 
-    vcycle!(ec, rc, 2*h; nu1=nu1, nu2=nu2)
+    vcycle!(ec, rc, 2*h;
+            nu1=nu1,
+            nu2=nu2,
+            smoother=smoother)
 
     # 5. Prolongate correction
     ef = prolong_bilinear(ec[2:Nc+1, 2:Nc+1])
@@ -118,7 +125,7 @@ function vcycle!(u, f, h; nu1=2, nu2=2)
 
     # 7. Post-smoothing
     for k in 1:nu2
-        redblack_step!(u, f, h)
+        smoother(u, f, h)
     end
 
     return u

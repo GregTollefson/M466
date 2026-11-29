@@ -1,0 +1,52 @@
+CPU Multigrid Thread Scaling
+Julia version: 1.10.3
+Julia threads: 1
+BLAS threads:  1
+
+Grid size N = 63
+Number of unknowns = 3969
+----------------------------------------------------------------------------
+Operation                    Serial(ms)   Threaded(ms)      Speedup
+----------------------------------------------------------------------------
+Red-black smoothing            0.003584       0.007107       0.504x
+Complete V-cycle               0.048593       0.219622       0.221x
+
+Grid size N = 127
+Number of unknowns = 16129
+----------------------------------------------------------------------------
+Operation                    Serial(ms)   Threaded(ms)      Speedup
+----------------------------------------------------------------------------
+Red-black smoothing            0.014238       0.026264       0.542x
+Complete V-cycle               0.456536       0.269434       1.694x
+
+Grid size N = 255
+Number of unknowns = 65025
+----------------------------------------------------------------------------
+Operation                    Serial(ms)   Threaded(ms)      Speedup
+----------------------------------------------------------------------------
+Red-black smoothing            0.060731       0.102820       0.591x
+Complete V-cycle               3.476430       1.056971       3.289x
+
+Grid size N = 511
+Number of unknowns = 261121
+----------------------------------------------------------------------------
+Operation                    Serial(ms)   Threaded(ms)      Speedup
+----------------------------------------------------------------------------
+Red-black smoothing            0.252188       0.406179       0.621x
+Complete V-cycle               4.737726       4.212327       1.125x
+
+Grid size N = 1023
+Number of unknowns = 1046529
+----------------------------------------------------------------------------
+Operation                    Serial(ms)   Threaded(ms)      Speedup
+----------------------------------------------------------------------------
+Red-black smoothing            1.077368       1.804710       0.597x
+Complete V-cycle              20.018883      22.336925       0.896x
+
+Grid size N = 2047
+Number of unknowns = 4190209
+----------------------------------------------------------------------------
+Operation                    Serial(ms)   Threaded(ms)      Speedup
+----------------------------------------------------------------------------
+Red-black smoothing            9.029927      12.576301       0.718x
+Complete V-cycle              99.593916     124.841596       0.798x

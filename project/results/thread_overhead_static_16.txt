@@ -1,0 +1,4 @@
+Julia threads: 16
+Minimum: 0.223456 ms
+Median:  0.265217 ms
+Maximum: 0.655327 ms
