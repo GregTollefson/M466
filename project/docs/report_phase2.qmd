@@ -1,6 +1,6 @@
 ---
 title: "Geometric Multigrid Solution of the Two-Dimensional Poisson Equation"
-subtitle: "M466 Numerical Analysis Project — Phase 2: CPU Baseline, Parallelization and Memory Optimization"
+subtitle: "M466 Numerical Analysis Project — Phase 2: CPU Optimization and CUDA Acceleration"
 date: "2026-11-29"
 format:
   html:
@@ -20,7 +20,7 @@ execute:
 
 # Introduction
 
-Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the sequential CPU benchmark and profiling experiments (Milestone 2.1), CPU multithreading (Milestone 2.2), and in-place operations and preallocated workspace (Milestone 2.3). GPU experiments will be added as the project progresses.
+Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the sequential CPU benchmark and profiling experiments (Milestone 2.1), CPU multithreading (Milestone 2.2), in-place operations and preallocated workspace (Milestone 2.3), and the first custom CUDA kernels and GPU operator benchmark (Milestone 2.4.1).
 
 The central objective is to distinguish the numerical efficiency of multigrid from the performance gains attributable to implementation improvements, CPU multithreading, and GPU acceleration. The original sequential solver is retained as a numerical and performance reference.
 
@@ -285,7 +285,7 @@ Using the sample fraction for finest-grid smoothing alone, $p=2168/7787\approx0.
 
 ## GPU implementation
 
-The GPU implementation will begin with custom CUDA.jl kernels for red and black smoothing passes, followed by the residual stencil and grid transfers. The GPU V-cycle should retain data on the device to minimize host-device transfers. Kernel launch overhead, synchronization, coarse-grid occupancy, memory layout, and floating-point precision will be considered.
+The GPU implementation begins with a diagnostic vector-addition kernel and the Poisson operator (M2.4.1), followed by red and black smoothing passes, the fused residual stencil and grid transfers. The GPU V-cycle should retain data on the device to minimize host-device transfers. Kernel launch overhead, synchronization, coarse-grid occupancy, memory layout, and floating-point precision will be considered.
 
 Float64 will be retained for the initial CPU/GPU comparison. Any Float32 experiment should be treated separately and evaluated against a precision-appropriate accuracy criterion. GPU timings will include appropriate device synchronization, warm-up, and a clear distinction between device-resident solve time and end-to-end time including transfers.
 
@@ -295,7 +295,7 @@ The sequential reference solves a problem with approximately 4.19 million unknow
 
 Profiling identifies red-black smoothing as a substantial computational cost. Direct component measurements demonstrate that smoothing allocates no heap memory, whereas residual calculation, grid transfers, and solution correction allocate large temporary arrays. The full-solve allocation can be reconstructed from the individual V-cycle and convergence-check allocations to the precision of the reported benchmark.
 
-At the conclusion of M2.1, CPU multithreading was the next implementation milestone. M2.2 subsequently measured parallel smoothing and V-cycle speedups while preserving the sequential reference. Memory optimization is treated separately in M2.3 to distinguish its effects from parallelization. No GPU speedups have yet been measured.
+At the conclusion of M2.1, CPU multithreading was the next implementation milestone. M2.2 subsequently measured parallel smoothing and V-cycle speedups while preserving the sequential reference. Memory optimization is treated separately in M2.3 to distinguish its effects from parallelization. No GPU speedups were measured in M2.1; the initial component-level GPU measurements are reported in M2.4.1.
 
 # Milestone 2.2: CPU multithreading
 
@@ -730,6 +730,124 @@ The V-cycle and complete-solve benchmarks use different source arrays and measur
 
 The observed improvements do not isolate the contribution of each memory optimization. No raw timing replicates, confidence intervals, peak resident memory, bandwidth counters or explicit affinity experiments are available. Adaptive threshold retuning and additional CPU parallelization are deferred to future work.
 
+# Milestone 2.4.1: CUDA environment and Poisson operator
+
+## Environment verification and compiler compatibility
+
+The first GPU experiment uses the same desktop as the CPU benchmarks: an AMD Ryzen 9 9950X, 64 GB of system memory and an NVIDIA GeForce RTX 5090 under WSL. The NVIDIA diagnostic identifies the RTX 5090, and CUDA.jl reports compute capability 12.0 (`sm_120`) and 31.843 GiB of device memory. CUDA is added to the M466 `Project.toml` and `Manifest.toml` rather than relying on the global Julia environment.
+
+| Parameter | M2.4.1 configuration |
+|:--|:--|
+| Julia | 1.10.14 |
+| CUDA.jl / CUDACore | 6.5.1 / 6.5.1 |
+| GPUCompiler | 2.25.0 |
+| NVIDIA driver (WSL host) | 610.88 |
+| GPU | NVIDIA GeForce RTX 5090 (`sm_120`) |
+| Arithmetic | Float64 |
+| Julia threads (operator benchmark) | 1 |
+| CUDA block dimensions | 32 × 8 (256 threads) |
+| Timing repetitions | 10 |
+
+Under Julia 1.10.3, CUDA initialization succeeded with compiled modules disabled, but normal package loading failed during precompilation. After installation into the project environment, even a simple `CUDA.fill` operation failed with invalid LLVM IR. Installing Julia 1.10.14 alongside the original installation resolved the observed failures: normal CUDA loading and a Float64 array computation both passed. This identifies a successful software configuration, not the precise underlying compiler defect. The existing CPU regression suite was subsequently reported passing under Julia 1.10.14 using the 16-thread test sequence. Historical M2.1–M2.3 timings remain those obtained under Julia 1.10.3; the M2.4.1 CPU and GPU timings are collected in the same newer Julia process.
+
+A diagnostic custom vector-addition kernel in `src/gpu/vector_add_gpu.jl` launches four blocks of 256 threads for 1,000 elements. The bounds guard excludes the 24 excess threads. The test reports exact agreement with the CPU result. This confirms custom kernel compilation and execution independently of the multigrid algorithm.
+
+## CUDA finite-difference operator
+
+The first numerical GPU component is the matrix-free negative Laplacian. The input solution includes boundary points and has dimensions $(N+2)\times(N+2)$, while the preallocated output has dimensions $N\times N$. The GPU kernel implements the same arithmetic ordering as the M2.3 in-place CPU operator. Each thread reads the central value and its four neighbors, then writes one distinct output element. Because the input is read-only during this operation, no inter-thread data dependency or block-level barrier is required.
+
+```julia
+function apply_operator_kernel!(Au, u, invh2, N)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    j = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+
+    if i <= N && j <= N
+        ii = i + 1
+        jj = j + 1
+        @inbounds Au[i,j] = (
+            4*u[ii,jj] - u[ii-1,jj] - u[ii+1,jj]
+            - u[ii,jj-1] - u[ii,jj+1]
+        ) * invh2
+    end
+    return nothing
+end
+```
+
+The wrapper `apply_operator_gpu!` in `src/gpu/operator_gpu.jl` checks array dimensions, computes `invh2 = 1 / h^2` on the host and launches the kernel asynchronously. The grid dimensions are `cld(N, 32)` and `cld(N, 8)`. Adjacent threads along the first dimension access adjacent Julia column-major elements, favoring coalesced global-memory accesses. The block dimensions are an initial implementation choice, not an experimentally optimized configuration. Synchronization is performed by the caller when needed.
+
+## Numerical validation
+
+The operator test uses seeded random Float64 interior values with zero boundary values and compares the GPU result against `apply_operator!` on the CPU. CUDA scalar indexing is disabled. All seven tests ($N=3,15,63,127,255,511,1023$) pass with zero maximum absolute error and zero reported relative maximum error. The subsequent benchmark validates eight larger-range configurations, again with zero error. The reported relative error is $\|A_hu_{\rm GPU}-A_hu_{\rm CPU}\|_\infty/\max(\|A_hu_{\rm CPU}\|_\infty,\epsilon)$, where the infinity norm here denotes the maximum absolute **entry** and $\epsilon$ is the Float64 machine epsilon. This is numerical agreement for the tested arrays, not a proof of agreement for every floating-point input or an independent discretization-error test.
+
+## Benchmark methodology
+
+`benchmarks/benchmark_operator_gpu.jl` compares three modes for eight grid dimensions from 63 to 8191. CPU and GPU buffers are allocated before timing. Each mode is warmed up before ten elapsed wall-clock measurements using `time_ns()`; the median is reported. The inputs are seeded random Float64 interior values with homogeneous boundary values. The modes are:
+
+- **CPU in-place:** `apply_operator!`, using one Julia thread and a preallocated output.
+- **GPU resident:** `apply_operator_gpu!` with device-resident input and output, followed by `CUDA.synchronize()`.
+- **GPU including transfers:** copy the padded input to the preallocated GPU array, launch the kernel, copy the result into the preallocated CPU output and synchronize.
+
+The GPU-resident time includes launch and host synchronization overhead, not just device execution time. The transfer-inclusive time excludes memory allocation, runtime initialization and initial buffer construction; it is an end-to-end *operator call*, not an end-to-end solver measurement. No CPU parallel operator is used in this experiment. The modes are timed in a fixed order, with no raw replicate distribution or hardware counter measurements retained.
+
+## Execution time and speedup
+
+| $N$ | Unknowns | CPU (ms) | GPU resident (ms) | GPU + transfers (ms) | Resident speedup | Transfer speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 63 | 3,969 | 0.000796 | 0.028655 | 0.081601 | 0.028 | 0.010 |
+| 127 | 16,129 | 0.002801 | 0.028970 | 0.124557 | 0.097 | 0.022 |
+| 255 | 65,025 | 0.011712 | 0.021666 | 0.256173 | 0.541 | 0.046 |
+| 511 | 261,121 | 0.049128 | 0.019300 | 0.417131 | 2.546 | 0.118 |
+| 1023 | 1,046,529 | 0.376346 | 0.031213 | 1.210867 | 12.058 | 0.311 |
+| 2047 | 4,190,209 | 2.438934 | 0.045271 | 4.155349 | 53.874 | 0.587 |
+| 4095 | 16,769,025 | 10.280479 | 0.251501 | 16.201008 | 40.877 | 0.635 |
+| 8191 | 67,092,481 | 43.321732 | 0.792578 | 69.196190 | 54.659 | 0.626 |
+
+![Median operator execution time for all three modes. Both axes are logarithmic.](figures/m241_execution_time.png){width=90%}
+
+The smallest grids favor the CPU: the GPU-resident times remain approximately 0.019–0.029 ms for $N\leq511$, consistent with a substantial fixed launch and synchronization cost. The first measured GPU advantage is at $N=511$, where the resident GPU is 2.55 times faster. The measured transition is bracketed by $N=255$ and $N=511$; no intermediate dimensions were tested.
+
+For each mode, speedup is the ratio of the median CPU time to the median GPU time:
+
+$$
+S_{\rm resident}=\frac{T_{\rm CPU}}{T_{\rm resident}},\qquad
+S_{\rm transfer}=\frac{T_{\rm CPU}}{T_{\rm transfer}}.
+$$
+
+![GPU speedup relative to the in-place single-threaded CPU operator; the horizontal line indicates equal runtime.](figures/m241_speedup.png){width=90%}
+
+At $N=2047$, the GPU-resident speedup is 53.87. The largest measured resident speedup, 54.66, occurs at $N=8191$ (67.09 million interior points), with 0.793 ms GPU time compared with 43.322 ms CPU time. The speedup is not monotone: it falls to 40.88 at $N=4095$ before increasing again. Cache behavior, memory throughput and timing variability are possible contributors; this experiment does not isolate them.
+
+The transfer-inclusive mode is slower than the CPU at every measured dimension. At $N=8191$ its 69.196 ms median is substantially greater than both the resident GPU time and the CPU time. These results motivate retaining the entire multigrid workspace on the device rather than copying arrays between the host and GPU after each operation.
+
+## Effective logical memory bandwidth
+
+The stencil logically reads five Float64 values and writes one Float64 value for each output point. Counting these accesses gives $48N^2$ bytes of logical work. For a median runtime $T$ in seconds, the effective logical bandwidth is
+
+$$
+B_{\rm eff}=\frac{48N^2}{10^9 T}\quad\text{GB/s}.
+$$
+
+| $N$ | CPU (GB/s) | Resident GPU (GB/s) |
+|---:|---:|---:|
+| 63 | 239.34 | 6.65 |
+| 127 | 276.40 | 26.72 |
+| 255 | 266.50 | 144.06 |
+| 511 | 255.13 | 649.44 |
+| 1023 | 133.48 | 1609.40 |
+| 2047 | 82.47 | 4442.80 |
+| 4095 | 78.30 | 3200.44 |
+| 8191 | 74.34 | 4063.25 |
+
+![Effective logical memory bandwidth, counting stencil reads and writes, rather than measured DRAM traffic.](figures/m241_bandwidth.png){width=90%}
+
+The maximum reported GPU effective logical bandwidth is 4,442.80 GB/s at $N=2047$. This metric counts repeated logical neighbor reads, including reads potentially served by cache. It is not physical GDDR bandwidth, PCIe throughput or a measured hardware counter. CPU logical bandwidth can likewise exceed physical system-memory bandwidth. The results are useful as a normalized stencil throughput metric, but they cannot establish the hardware bottleneck without further profiling.
+
+## M2.4.1 conclusions and next steps
+
+The first production CUDA kernel preserves the numerical behavior of the in-place CPU operator in every reported test, while achieving substantial device-resident component speedups on larger grids. The highest measured speedup of 54.66 applies only to this operator and the single-threaded CPU comparator; it is not a V-cycle or complete-solver speedup and is not a comparison against the 16-thread optimized M2.3 solver. In particular, the optimized CPU residual already fuses the operator with subtraction, so the standalone operator timing cannot be substituted directly into the full-solver profile.
+
+M2.4.2 will implement red-black Gauss–Seidel using ordered color passes. M2.4.3 will address the fused residual and grid transfers; M2.4.4 will compare components and investigate launch configuration. The small-grid overhead motivates studying the treatment of coarse levels, but it does not by itself justify moving coarse grids back to the CPU, since transfers introduce their own costs. Full GPU-resident V-cycles and convergence validation remain future work in M2.5.
+
 # Revised Phase 2 roadmap
 
 | Milestone | Objective | Status |
@@ -737,7 +855,11 @@ The observed improvements do not isolate the contribution of each memory optimiz
 | M2.1 | Sequential CPU benchmark, statistical profiling, component measurements | Complete |
 | M2.2 | Multithreaded red-black smoothing and thread scaling | Complete |
 | M2.3 | In-place operations and preallocated multigrid workspace | Experiments and analysis complete |
-| M2.4 | Custom CUDA kernels and component-level GPU validation | Next |
+| M2.4.0 | Directory refactoring for CPU and GPU implementations | Complete |
+| M2.4.1 | CUDA environment, vector addition and Poisson operator validation and benchmarking | Experiments and analysis complete |
+| M2.4.2 | Red-black Gauss–Seidel CUDA kernels | Next |
+| M2.4.3 | Fused residual, restriction and prolongation CUDA kernels | Planned |
+| M2.4.4 | Comparative GPU component benchmarking and launch tuning | Planned |
 | M2.5 | Complete GPU-resident multigrid V-cycle | Planned |
 | M2.6 | Comparative numerical and performance analysis | Planned |
 | M2.7 | Final report and reproducibility review | Planned |
@@ -814,6 +936,32 @@ awk 'FNR == 1 && NR != 1 {next} {print}' \
 ```
 
 The two consolidated M2.3 CSVs contain 144 aggregate observations each. The static figures can be regenerated from those files with `python3 docs/plot_m23.py` (Matplotlib required). The adaptive test loop above is a reproduction sequence; a passing log was not supplied for every thread count.
+
+For M2.4.1, use Julia 1.10.14 with the project dependencies instantiated. The commands below are run from `project/`; adjust the Julia installation path as needed. Earlier CPU timing results used Julia 1.10.3.
+
+```bash
+export PATH="$HOME/software/julia-1.10.14/bin:$PATH"
+julia --version
+julia --project=.. -e 'using Pkg; Pkg.instantiate()'
+julia --project=.. -e 'using CUDA; CUDA.versioninfo(); @show CUDA.functional()'
+julia --project=.. tests/test_vector_add_gpu.jl
+julia --project=.. tests/test_operator_gpu.jl
+julia --project=.. --threads=1 benchmarks/benchmark_operator_gpu.jl
+```
+
+The CPU regression sequence reported passing under Julia 1.10.14 is:
+
+```bash
+for test in tests/test_inplace.jl tests/test_redblack_threaded.jl \
+    tests/test_solver.jl tests/test_vcycle_adaptive.jl \
+    tests/test_vcycle_threaded.jl tests/test_vcycle_workspace.jl \
+    tests/test_workspace.jl tests/test_workspace_adaptive.jl \
+    tests/validate_solver.jl; do
+    julia --project=.. --threads=16 "$test" || exit 1
+done
+```
+
+The original eight-row M2.4.1 timing CSV is preserved at `docs/data/m241_operator_gpu.csv`. The three static figures can be regenerated with `python3 docs/plot_m241.py` (Matplotlib required), without running Julia or accessing a GPU. To plot a fresh experiment instead, first copy `results/m241_operator_gpu.csv` to `docs/data/m241_operator_gpu.csv`.
 
 To render this report from `project/` using Quarto:
 
