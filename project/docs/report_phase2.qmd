@@ -1,6 +1,6 @@
 ---
 title: "Geometric Multigrid Solution of the Two-Dimensional Poisson Equation"
-subtitle: "M466 Numerical Analysis Project — Phase 2: Sequential CPU Baseline and Parallelization"
+subtitle: "M466 Numerical Analysis Project — Phase 2: CPU Baseline, Parallelization and Memory Optimization"
 date: "2026-11-29"
 format:
   html:
@@ -20,7 +20,7 @@ execute:
 
 # Introduction
 
-Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the completed sequential CPU benchmark and profiling experiments (Milestone 2.1) and the CPU multithreading experiments (Milestone 2.2). Subsequent memory-management and GPU experiments will be added as the project progresses.
+Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the sequential CPU benchmark and profiling experiments (Milestone 2.1), CPU multithreading (Milestone 2.2), and in-place operations and preallocated workspace (Milestone 2.3). GPU experiments will be added as the project progresses.
 
 The central objective is to distinguish the numerical efficiency of multigrid from the performance gains attributable to implementation improvements, CPU multithreading, and GPU acceleration. The original sequential solver is retained as a numerical and performance reference.
 
@@ -248,7 +248,7 @@ allocates approximately one interior matrix in the observed component benchmark.
 @views u[2:N+1, 2:N+1] .+= ef
 ```
 
-This change has not yet been implemented or measured. Its correctness and actual allocation savings must be tested.
+This view-based change was a candidate during M2.1; M2.3 instead implements and validates a direct interior correction loop.
 
 ## Reconciliation with complete-solve allocations
 
@@ -271,7 +271,7 @@ The reconstructed allocation rounds to 2727.737 MB, exactly matching the precisi
 
 Red-black Gauss–Seidel is a natural starting point because all points of a given color depend only on neighbors of the opposite color. Points of one color can therefore be updated concurrently, provided all red updates finish before the black pass begins and all black updates finish before the next sweep.
 
-The multithreaded experiments preserve the original stencil and red-black ordering. Thread counts of 1, 2, 4, 8, 16, and 32 were tested. The results, including investigation of coarse-grid scheduling overhead and size-dependent parallel execution, are documented in Milestone 2.2 below. Full-solve comparisons to the same relative residual tolerance remain necessary in the later comparative milestone.
+The multithreaded experiments preserve the original stencil and red-black ordering. Thread counts of 1, 2, 4, 8, 16, and 32 were tested. The results, including investigation of coarse-grid scheduling overhead and size-dependent parallel execution, are documented in Milestone 2.2 below. Full-solve comparisons to the same relative residual tolerance are reported in M2.3.
 
 ## Amdahl's law
 
@@ -295,7 +295,7 @@ The sequential reference solves a problem with approximately 4.19 million unknow
 
 Profiling identifies red-black smoothing as a substantial computational cost. Direct component measurements demonstrate that smoothing allocates no heap memory, whereas residual calculation, grid transfers, and solution correction allocate large temporary arrays. The full-solve allocation can be reconstructed from the individual V-cycle and convergence-check allocations to the precision of the reported benchmark.
 
-At the conclusion of M2.1, CPU multithreading was the next implementation milestone. M2.2 subsequently measured parallel smoothing and V-cycle speedups while preserving the sequential reference. Memory optimization remains a separate milestone to distinguish its effects from parallelization. No GPU speedups have yet been measured.
+At the conclusion of M2.1, CPU multithreading was the next implementation milestone. M2.2 subsequently measured parallel smoothing and V-cycle speedups while preserving the sequential reference. Memory optimization is treated separately in M2.3 to distinguish its effects from parallelization. No GPU speedups have yet been measured.
 
 # Milestone 2.2: CPU multithreading
 
@@ -536,16 +536,208 @@ Important limitations of the current experiment are:
 
 ## M2.2 conclusions
 
-The numerical tests show exact agreement for the tested dynamic and adaptive cases. The scheduling diagnostics explain why indiscriminate parallelization is ineffective on coarse grids, and static scheduling with grid-dependent activation avoids the extreme delays observed in fully dynamic V-cycles. The best final measured smoothing and V-cycle medians at $N=2047$ were 1.906755 ms (16-thread static) and 76.655480 ms (16-thread adaptive), respectively. These provide a pre-workspace-optimization CPU reference, not a final optimized CPU or GPU baseline. The next milestone, M2.3, will target in-place operations and preallocated workspaces, with numerical and performance verification against the preserved implementations.
+The numerical tests show exact agreement for the tested dynamic and adaptive cases. The scheduling diagnostics explain why indiscriminate parallelization is ineffective on coarse grids, and static scheduling with grid-dependent activation avoids the extreme delays observed in fully dynamic V-cycles. The best final measured smoothing and V-cycle medians at $N=2047$ were 1.906755 ms (16-thread static) and 76.655480 ms (16-thread adaptive), respectively. These provide a pre-workspace-optimization CPU reference, not a final optimized CPU or GPU baseline. M2.3 below targets in-place operations and preallocated workspaces, with numerical and performance verification against the preserved implementations.
+
+# Milestone 2.3: In-place operations and preallocated workspace
+
+## Computational changes
+
+The M2.1 profile and allocation analysis motivated an implementation that preserves the geometric multigrid algorithm while reducing temporary storage and memory traffic. The reference implementation and the M2.2 adaptive smoother are retained unchanged.
+
+The optimized residual is evaluated directly using the five-point stencil:
+
+$$
+r_{i,j}=f_{i,j}-h^{-2}(4u_{i,j}-u_{i-1,j}-u_{i+1,j}-u_{i,j-1}-u_{i,j+1}).
+$$
+
+`compute_residual!` fuses the operator application and subtraction in one pass, avoiding a separate $A_hu$ array. `apply_operator!` is available when the operator itself is required. Both precompute the reciprocal of $h^2$, use column-major loop ordering and remove bounds checks inside dimension-validated loops.
+
+Full-weighting restriction uses the stencil
+
+$$
+\frac{1}{16}\begin{bmatrix}1&2&1\\2&4&2\\1&2&1\end{bmatrix}.
+$$
+
+The center of coarse interior point $(I,J)$ is fine interior point $(2I,2J)$. Its nine-point neighborhood is entirely contained in the fine interior residual array, eliminating the padded fine-grid copy. The destination is supplied by the caller.
+
+`prolong_bilinear!` reads the existing boundary-inclusive coarse correction directly. Even/even fine interior indices copy a coarse point; odd/even and even/odd indices average two neighbors; odd/odd indices interpolate four neighbors using the original two-stage averaging order. This avoids padded copies and intermediate fine-grid arrays. A separate direct loop applies the resulting correction to the fine solution.
+
+| Operation | Reference implementation | M2.3 implementation |
+|:--|:--|:--|
+| Poisson operator | Allocate output | `apply_operator!` |
+| Residual | Allocate operator output and residual | `compute_residual!` (fused) |
+| Restriction | Allocate padded residual and coarse output | `restrict_full_weighting!` |
+| Coarse error | Allocate and zero each cycle | Reuse `ec` with `fill!` |
+| Prolongation | Pad, interpolate and extract slices | `prolong_bilinear!` |
+| Fine correction | Indexed broadcast | Direct interior loop |
+| Convergence check | Allocate new residual arrays | Reuse finest-level residual |
+
+## Workspace architecture
+
+For every non-coarsest level with dimension $n$ and $n_c=(n-1)/2$, `MGLevelWorkspace` owns four Float64 matrices:
+
+| Array | Dimensions | Purpose |
+|:--|:--|:--|
+| `r` | $n\times n$ | Residual |
+| `rc` | $n_c\times n_c$ | Restricted residual |
+| `ec` | $(n_c+2)\times(n_c+2)$ | Coarse error with boundary points |
+| `ef` | $n\times n$ | Prolongated correction |
+
+`MGWorkspace(N)` allocates a vector of these levels once, requiring $N=2^k-1$. The finest-grid solution and source remain external. The hierarchy has ten workspace levels at $N=2047$; the final $1\times1$ interior problem is solved directly. The residual and transfer arrays are allocated with `undef` because their entries are fully overwritten. The coarse error array is reset to zero before every recursive call, preserving homogeneous error boundary conditions and a zero initial correction.
+
+Ignoring boundary and array metadata overhead, the storage per level is approximately $8(2n^2+2n_c^2)$ bytes, giving $O(N^2)$ workspace storage over the geometric hierarchy. This changes neither the asymptotic work per V-cycle nor the mathematical discretization. Reuse removes repeated numerical array allocation; it does not imply that the solver consumes no memory.
+
+`vcycle_workspace!` performs the same pre-smoothing, residual, restriction, recursive error solve, prolongation, correction and post-smoothing sequence as the reference. It accepts either the sequential or adaptive smoother. The current workspace uses concrete CPU matrices; GPU-resident arrays and kernels remain future work.
+
+## Numerical validation
+
+| Test suite | Assertions reported passing |
+|:--|---:|
+| In-place operator and fused residual | 20 |
+| In-place full-weighting restriction | 12 |
+| In-place bilinear prolongation | 18 |
+| Workspace construction and invalid grid rejection | 195 |
+| Sequential workspace V-cycle | 49 |
+| Adaptive workspace V-cycle | 84 |
+
+The first five suites account for 294 assertions. An additional run of the adaptive suite was reported passing (84 assertions); the thread count and full logs for that run were not supplied, so multiple passing thread configurations are not claimed. The complete-solve benchmarks subsequently verify convergence under all tested thread configurations.
+
+The operator and residual tests use approximate agreement, while restriction and prolongation preserve operation ordering and are tested for exact agreement. The prolongation tests also verify complete overwrite of a destination initialized to `NaN`. Sequential component tests and repeated workspace V-cycle tests assert zero allocated bytes after warm-up. The adaptive test compares five successive V-cycles against both reference and sequential workspace results. It tests exact agreement between workspace smoothing variants and approximate agreement with the reference, allowing for floating-point differences from the reciprocal multiplication. All complete-solve measurements meet the same relative residual tolerance; matching residuals do not constitute an independent discretization-error test.
+
+## Controlled benchmark methodology
+
+The experiment compares four configurations in each Julia process:
+
+| Method | Storage | Smoother |
+|:--|:--|:--|
+| Baseline | Dynamic | Sequential |
+| Adaptive | Dynamic | M2.2 adaptive |
+| Workspace | Preallocated | Sequential |
+| Combined | Preallocated | M2.2 adaptive |
+
+Julia 1.10.3, Float64, one BLAS thread, six grid dimensions ($N=63,127,255,511,1023,2047$) and six Julia thread counts (1, 2, 4, 8, 16, 32) are used. Each method is warmed up, initial conditions are reset and garbage collection is requested outside the timed region. Execution order rotates across methods. The V-cycle experiment uses a seeded random source and ten repetitions; the full-solve experiment uses $f(x,y)=1$, five repetitions, tolerance $10^{-8}$ and a maximum of 50 cycles. Julia `@timed` provides elapsed time and cumulative allocated bytes. The complete solver includes initial and post-cycle convergence checks. Workspace construction is excluded from both timed algorithms and is measured separately for complete solves.
+
+Speedups in the comparison tables use the sequential dynamic reference in the same Julia process, as in M2.2. A common one-thread reference from the corresponding M2.3 experiment is also reported for the largest-grid optimized configuration. The M2.1 isolated component timing is not used as the denominator for these comparisons.
+
+## V-cycle performance
+
+### Sequential memory optimization
+
+| $N$ | Baseline (ms) | Workspace (ms) | Speedup | Baseline allocated (MB) |
+| :-- | ---: | ---: | ---: | ---: |
+| 63 | 0.076852 | 0.033128 | 2.320 | 0.308032 |
+| 127 | 0.227522 | 0.116695 | 1.950 | 1.222560 |
+| 255 | 1.399922 | 0.516066 | 2.713 | 4.885504 |
+| 511 | 4.269461 | 1.815100 | 2.352 | 19.550304 |
+| 1023 | 22.917806 | 8.629797 | 2.656 | 78.238912 |
+| 2047 | 102.016261 | 50.867210 | 2.006 | 313.055520 |
+
+All sequential workspace calls have zero measured recurring heap allocation. The one-thread speedups range from 1.950 to 2.713. The improvement cannot be attributed to preallocation alone: stencil fusion, bounds-check removal, reciprocal multiplication, and reduced copying also change computational and memory-access costs.
+
+![Sequential V-cycle allocation, including all recursively visited levels, but excluding workspace construction.](figures/m23_allocations.png){width=90%}
+
+### Combined memory optimization and threading
+
+The following median times (ms) are for $N=2047$.
+
+| Threads | Baseline | Adaptive | Workspace | Combined | Combined speedup |
+| :-- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 102.016261 | 101.143785 | 50.867210 | 50.591778 | 2.016 |
+| 2 | 100.364844 | 95.252676 | 50.832525 | 46.366748 | 2.165 |
+| 4 | 100.304990 | 82.891964 | 49.268897 | 33.178936 | 3.023 |
+| 8 | 96.561215 | 79.205807 | 47.384996 | 28.709215 | 3.363 |
+| 16 | 99.893396 | 77.117582 | 50.418438 | 27.846160 | 3.587 |
+| 32 | 97.174806 | 80.362591 | 46.611772 | 29.703868 | 3.271 |
+
+![Largest-grid median V-cycle runtime by configured Julia thread count.](figures/m23_vcycle.png){width=90%}
+
+The fastest largest-grid median is 27.846160 ms with 16 threads, compared with 99.893396 ms for the reference in the same run (speedup 3.587, runtime reduction 72.12%). At this configuration, measured cumulative allocation falls from 313.055520 MB to 0.142080 MB (99.955% reduction). The remaining allocations are consistent with the overhead of threaded scheduling; the current experiment does not directly profile their origin.
+
+![Combined V-cycle speedup relative to the baseline measured within the same process.](figures/m23_grid_speedup.png){width=90%}
+
+The existing adaptive thresholds remain unchanged. Eight-thread smoothing is counterproductive at some smaller grids; for example, at $N=255$ and $N=511$, the combined method is slower than the sequential workspace method in the same process. These observations motivate retuning the thresholds for the optimized V-cycle, rather than assuming the M2.2 choices are universally optimal.
+
+## Complete solver performance
+
+### Convergence and sequential runtime
+
+| $N$ | V-cycles | Relative residual | Baseline (s) | Workspace (s) | Speedup |
+| :-- | ---: | ---: | ---: | ---: | ---: |
+| 63 | 7 | 4.0298e-09 | 0.000515 | 0.000190 | 2.715 |
+| 127 | 7 | 4.0916e-09 | 0.002806 | 0.000704 | 3.983 |
+| 255 | 7 | 4.1022e-09 | 0.011972 | 0.003079 | 3.888 |
+| 511 | 7 | 4.1016e-09 | 0.031908 | 0.012401 | 2.573 |
+| 1023 | 7 | 4.0997e-09 | 0.136246 | 0.061220 | 2.226 |
+| 2047 | 7 | 4.0987e-09 | 0.729971 | 0.406329 | 1.797 |
+
+All 144 aggregate complete-solve configurations (six grids, six thread counts, four methods; five repetitions each) reach the tolerance in seven V-cycles. The reported residuals agree to the displayed precision, near $4.1\times10^{-9}$. Grid-independent iteration counts are observed for this problem over the tested range, not established for arbitrary problems.
+
+### Combined solve runtime
+
+The following median times (s) are for $N=2047$.
+
+| Threads | Baseline | Adaptive | Workspace | Combined | Combined speedup |
+| :-- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.729971 | 0.733992 | 0.406329 | 0.407686 | 1.791 |
+| 2 | 0.720402 | 0.730344 | 0.416163 | 0.370375 | 1.945 |
+| 4 | 0.683484 | 0.632640 | 0.408526 | 0.291355 | 2.346 |
+| 8 | 0.755692 | 0.614703 | 0.405572 | 0.252588 | 2.992 |
+| 16 | 0.750491 | 0.574418 | 0.419667 | 0.237419 | 3.161 |
+| 32 | 0.763826 | 0.587021 | 0.408657 | 0.250256 | 3.052 |
+
+![Largest-grid median complete-solve runtime, including convergence checks but excluding workspace initialization.](figures/m23_solver.png){width=90%}
+
+The fastest largest-grid solve is 0.237419 s using 16 threads, yielding a within-process speedup of 3.161 and a 68.36% runtime reduction. The 32-thread result is slower than the 16-thread result. This is consistent with the V-cycle experiment but does not establish the independent effect of simultaneous multithreading or core placement.
+
+At $N=127$ with 32 configured threads, the unusually high baseline median produces an apparent combined speedup above five. The adaptive policy does not activate threading at this dimension. This comparison is not evidence of a fivefold parallel speedup; timing variation and the baseline choice must be considered.
+
+### One-time workspace cost and cumulative allocation
+
+| $N$ | Setup (ms) | Setup allocation (MB) |
+| :-- | ---: | ---: |
+| 63 | 0.017 | 0.108 |
+| 127 | 0.019 | 0.432 |
+| 255 | 0.041 | 1.735 |
+| 511 | 0.100 | 6.962 |
+| 1023 | 0.255 | 27.903 |
+| 2047 | 2.278 | 111.724 |
+
+The initialization table uses the one-thread process. At $N=2047$ with 16 threads, the workspace construction median is 1.996 ms and its cumulative allocation is 111.723568 MB. The reference solve allocates 2727.737056 MB cumulatively, while the combined solve allocates 0.994560 MB excluding construction (99.964% less). Adding the separately measured setup allocation to the combined solve allocation gives approximately 112.718128 MB (95.87% less than the reference solve). This is a comparison of cumulative allocations, not peak resident memory. The setup time is measured separately and is not included in reported solver times; allocation with `undef` need not touch every memory page at construction.
+
+## M2.3 conclusions and optimized CPU baseline
+
+Memory management is the largest individual implementation improvement in the tested largest-grid configuration. Combining it with the adaptive red-black smoother further reduces runtime without changing the numerical convergence behavior. The following optimized CPU reference is recommended for the initial Float64 GPU comparisons.
+
+| Metric | Value |
+| :-- | ---: |
+| Grid dimension | 2047 |
+| Unknowns | 4,190,209 |
+| Julia threads | 16 |
+| BLAS threads | 1 |
+| Precision | Float64 |
+| Median V-cycle (ms) | 27.846160 |
+| Median complete solve (s) | 0.237419 |
+| Workspace setup (ms) | 1.996 |
+| Workspace setup allocation (MB) | 111.723568 |
+| V-cycle allocation (MB) | 0.142080 |
+| Complete solve allocation (MB) | 0.994560 |
+| V-cycle speedup (local / common) | 3.587 / 3.664 |
+| Complete solve speedup (local / common) | 3.161 / 3.075 |
+| V-cycles | 7 |
+| Relative residual | 4.0987e-09 |
+
+The V-cycle and complete-solve benchmarks use different source arrays and measurement protocols; their timings should not be combined as if they came from the same run. Both local and common speedups describe the effects of memory optimization plus threading, not pure parallel scaling. The GPU comparison should preserve the source, tolerance, precision and timing boundaries, and separately report device initialization and host-device transfers. No GPU performance is measured in M2.3.
+
+The observed improvements do not isolate the contribution of each memory optimization. No raw timing replicates, confidence intervals, peak resident memory, bandwidth counters or explicit affinity experiments are available. Adaptive threshold retuning and additional CPU parallelization are deferred to future work.
 
 # Revised Phase 2 roadmap
 
 | Milestone | Objective | Status |
 |:--|:--|:--|
-| M2.1 | Sequential CPU benchmark, statistical profiling, component measurements | Experiments complete; commit status not verified |
-| M2.2 | Multithreaded red-black smoothing and thread scaling | Experiments and analysis complete; report render and commit pending local verification |
-| M2.3 | In-place operations and preallocated multigrid workspace | Next |
-| M2.4 | Custom CUDA kernels and component-level GPU validation | Planned |
+| M2.1 | Sequential CPU benchmark, statistical profiling, component measurements | Complete |
+| M2.2 | Multithreaded red-black smoothing and thread scaling | Complete |
+| M2.3 | In-place operations and preallocated multigrid workspace | Experiments and analysis complete |
+| M2.4 | Custom CUDA kernels and component-level GPU validation | Next |
 | M2.5 | Complete GPU-resident multigrid V-cycle | Planned |
 | M2.6 | Comparative numerical and performance analysis | Planned |
 | M2.7 | Final report and reproducibility review | Planned |
@@ -596,6 +788,32 @@ done
 ```
 
 The original experiments were executed in separate batches; the combined loop above is a convenient reproduction sequence, not the original ordering. The report figures are static PNGs in `docs/figures/`. The transcribed aggregate timing data underlying the M2.2 analysis are supplied in `docs/data/m22_initial_scaling.csv`, `m22_thread_overhead.csv` and `m22_comparative.csv`. The comparative CSV retains the medians, minima and both speedup definitions for all tested configurations; these are aggregate observations, not raw repetitions.
+
+The M2.3 validation and benchmark commands, run from `project/`, are:
+
+```bash
+julia --project=.. --threads=1 test_inplace.jl
+julia --project=.. --threads=1 test_workspace.jl
+julia --project=.. --threads=1 test_vcycle_workspace.jl
+for t in 1 2 8 32; do
+    julia --project=.. --threads=$t test_workspace_adaptive.jl || break
+done
+
+julia --project=.. --threads=1 benchmark_workspace.jl
+./run_workspace_benchmark.sh
+julia --project=.. --threads=1 benchmark_workspace_solver.jl
+./run_workspace_solver_benchmark.sh
+
+mkdir -p docs/data
+awk 'FNR == 1 && NR != 1 {next} {print}' \
+    results/m23_workspace_t{1,2,4,8,16,32}.csv \
+    > docs/data/m23_workspace.csv
+awk 'FNR == 1 && NR != 1 {next} {print}' \
+    results/m23_solver_t{1,2,4,8,16,32}.csv \
+    > docs/data/m23_solver.csv
+```
+
+The two consolidated M2.3 CSVs contain 144 aggregate observations each. The static figures can be regenerated from those files with `python3 docs/plot_m23.py` (Matplotlib required). The adaptive test loop above is a reproduction sequence; a passing log was not supplied for every thread count.
 
 To render this report from `project/` using Quarto:
 
