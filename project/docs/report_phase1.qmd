@@ -19,9 +19,9 @@ execute:
 
 # Introduction
 
-This project investigates the numerical solution of the two-dimensional Poisson equation using a geometric multigrid method. The ultimate objective is to compare a CPU reference implementation with parallel CPU and GPU implementations. Phase 1 establishes the mathematical formulation, constructs a matrix-free finite-difference solver in Julia, and verifies its convergence and numerical correctness.
+This project investigates the numerical solution of the two-dimensional Poisson equation using a geometric multigrid method. The ultimate objective is to compare a CPU reference implementation with parallel CPU and GPU implementations. Milestone1 establishes the mathematical formulation, constructs a matrix-free finite-difference solver in Julia, and verifies its convergence and numerical correctness.
 
-The principal components of the Phase 1 algorithm are a five-point finite-difference approximation to the Laplacian, red-black Gauss–Seidel relaxation, full-weighting restriction, bilinear prolongation, and a recursive multigrid V-cycle. Numerical experiments examine convergence as the number of unknowns increases and compare the multigrid result with an independently assembled sparse direct solve.
+The principal components of the Milestone1 algorithm are a five-point finite-difference approximation to the Laplacian, red-black Gauss–Seidel relaxation, full-weighting restriction, bilinear prolongation, and a recursive multigrid V-cycle. Numerical experiments examine convergence as the number of unknowns increases and compare the multigrid result with an independently assembled sparse direct solve.
 
 # Mathematical formulation
 
@@ -559,7 +559,7 @@ These three quantities must be distinguished:
 
 The five-point stencil has second-order local truncation error under appropriate smoothness assumptions, but the Phase 1 experiments did not compute a continuous exact solution or conduct a grid-refinement study against one. Thus, they validate the **linear solver**, not the absolute accuracy of the PDE approximation.
 
-# Discussion and Phase 1 conclusions
+# Discussion and Milestone1 conclusions
 
 Phase 1 produced a functioning matrix-free geometric multigrid solver for the two-dimensional Poisson equation with uniform forcing and zero Dirichlet boundary values. Red-black Gauss–Seidel smoothing, full-weighting restriction, bilinear prolongation, and a recursive V-cycle were implemented in Julia and verified on small grids.
 
@@ -567,7 +567,7 @@ The key experimental result is that seven V-cycles achieved a relative residual 
 
 The current implementation is intentionally a correctness-oriented CPU reference. It uses `Float64`, allocates temporary arrays during V-cycles, and has not yet undergone rigorous performance benchmarking. These choices make the code easier to inspect and validate but leave opportunities for optimization.
 
-# Next phase: Parallel CPU and GPU computation
+# Milestone2 : Parallel CPU and GPU computation
 
 Phase 2 will establish reliable CPU performance baselines and explore parallel implementations. Planned investigations include multithreaded red-black relaxation, CUDA kernels for red and black passes, GPU residual evaluation, restriction and prolongation, and a complete GPU V-cycle. Larger nested grids such as $N=1023$, $2047$, and $4095$ will help identify the problem sizes at which GPU execution becomes advantageous.
 
