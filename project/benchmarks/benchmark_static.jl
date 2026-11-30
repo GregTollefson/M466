@@ -6,11 +6,11 @@ using Statistics
 using Printf
 using Random
 
-include("operator.jl")
-include("redblack.jl")
-include("redblack_static.jl")
-include("residual.jl")
-include("multigrid.jl")
+include("../src/cpu/operator.jl")
+include("../src/cpu/redblack.jl")
+include("../src/cpu/redblack_static.jl")
+include("../src/cpu/residual.jl")
+include("../src/cpu/multigrid.jl")
 
 BLAS.set_num_threads(1)
 Random.seed!(42)

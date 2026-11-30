@@ -207,7 +207,7 @@ function solver_main()
     mkpath("results")
 
     filename =
-        "results/m23_solver_t$(Threads.nthreads()).csv"
+        joinpath(@__DIR__, "..", "results", "m23_solver_t$(Threads.nthreads()).csv")
 
     open(filename, "w") do io
 

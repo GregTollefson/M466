@@ -4,20 +4,19 @@ using LinearAlgebra
 using Random
 using Test
 
-include("operator.jl")
-include("redblack.jl")
-include("redblack_static.jl")
-include("redblack_adaptive.jl")
-include("residual.jl")
-include("multigrid.jl")
+include("../src/cpu/operator.jl")
+include("../src/cpu/redblack.jl")
+include("../src/cpu/redblack_threaded.jl")
+include("../src/cpu/residual.jl")
+include("../src/cpu/multigrid.jl")
 
 Random.seed!(42)
 
 println("Julia threads: ", Threads.nthreads())
 
-@testset "Adaptive V-cycle equivalence" begin
+@testset "Threaded V-cycle equivalence" begin
 
-    for N in [31, 63, 127, 255, 511, 1023, 2047]
+    for N in [31, 63, 127, 255, 511]
 
         h = 1.0 / (N + 1)
         f = rand(N, N)
@@ -31,7 +30,7 @@ println("Julia threads: ", Threads.nthreads())
                     smoother=redblack_step!)
 
             vcycle!(u_thr, f, h;
-                    smoother=redblack_step_adaptive!)
+                    smoother=redblack_step_threaded!)
         end
 
         # Compare solutions

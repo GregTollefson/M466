@@ -2,8 +2,8 @@ using LinearAlgebra
 using Random
 using Test
 
-include("redblack.jl")
-include("redblack_threaded.jl")
+include("../src/cpu/redblack.jl")
+include("../src/cpu/redblack_threaded.jl")
 
 Random.seed!(42)
 

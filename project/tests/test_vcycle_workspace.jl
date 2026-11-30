@@ -2,17 +2,17 @@ using Test
 using Random
 using LinearAlgebra
 
-include("operator.jl")
-include("residual.jl")
-include("redblack.jl")
-include("multigrid.jl")
+include("../src/cpu/operator.jl")
+include("../src/cpu/residual.jl")
+include("../src/cpu/redblack.jl")
+include("../src/cpu/multigrid.jl")
 
-include("operator_inplace.jl")
-include("residual_inplace.jl")
-include("restriction_inplace.jl")
-include("prolongation_inplace.jl")
-include("multigrid_workspace.jl")
-include("multigrid_inplace.jl")
+include("../src/cpu/operator_inplace.jl")
+include("../src/cpu/residual_inplace.jl")
+include("../src/cpu/restriction_inplace.jl")
+include("../src/cpu/prolongation_inplace.jl")
+include("../src/cpu/multigrid_workspace.jl")
+include("../src/cpu/multigrid_inplace.jl")
 
 Random.seed!(42)
 

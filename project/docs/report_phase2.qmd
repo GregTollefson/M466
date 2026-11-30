@@ -70,9 +70,9 @@ The CPU, memory, GPU, and environment are the previously reported desktop config
 
 Three separate Julia scripts implement the experiments without changing the original solver:
 
-- `benchmark_cpu.jl`: complete solve to the specified residual tolerance.
-- `profile_cpu.jl`: statistical sampling of ten complete solves at $N=2047$.
-- `benchmark_components.jl`: independent timing and allocation measurements of individual operations.
+- `benchmarks/benchmark_cpu.jl`: complete solve to the specified residual tolerance.
+- `benchmarks/profile_cpu.jl`: statistical sampling of ten complete solves at $N=2047$.
+- `benchmarks/benchmark_components.jl`: independent timing and allocation measurements of individual operations.
 
 For the complete-solve benchmark, arrays are constructed before timing, a warm-up solve is performed, and the initial solution is reset to zero before each repetition. Garbage collection is requested before each timed run. Julia's `@timed` records elapsed wall-clock time and cumulative allocated bytes during the solve. Median runtime is the primary metric; minimum runtime is retained as a supplementary measure.
 
@@ -144,7 +144,7 @@ The initial flat run collected 7,512 snapshots. The tree-format run collected 7,
 
 ## Finest-grid V-cycle breakdown
 
-| Source line in `multigrid.jl` | Operation | Samples | Share of V-cycle (%) |
+| Source line in `src/cpu/multigrid.jl` | Operation | Samples | Share of V-cycle (%) |
 |---:|:--|---:|---:|
 | 98 | Pre-smoothing | 1,088 | 17.77 |
 | 102 | Residual calculation | 762 | 12.44 |
@@ -309,7 +309,7 @@ $$
 
 The parity of $i+j$ partitions the grid into two colors. Each of the four stencil neighbors has the opposite parity from the central point. Consequently, while updating one color, no update reads a value being written by another update of that same color. For the ordinary non-aliasing arrays used in these experiments, the updates within each pass are independent. The red pass must complete before the black pass starts; the black pass must complete before the next sweep or another operation that reads the solution.
 
-The original sequential smoother is retained in `redblack.jl`. The dynamic variant in `redblack_threaded.jl` adds `Threads.@threads` to the outer column loop for both colors. The static variant in `redblack_static.jl` adds the explicit `:static` scheduling option. The inner loop remains over the first index because Julia stores matrices in column-major order. All three implementations use the same arithmetic, stencil, grid indexing, and boundary treatment.
+The original sequential smoother is retained in `src/cpu/redblack.jl`. The dynamic variant in `src/cpu/redblack_threaded.jl` adds `Threads.@threads` to the outer column loop for both colors. The static variant in `src/cpu/redblack_static.jl` adds the explicit `:static` scheduling option. The inner loop remains over the first index because Julia stores matrices in column-major order. All three implementations use the same arithmetic, stencil, grid indexing, and boundary treatment.
 
 ```julia
 # Dynamic scheduling: original loop body retained
@@ -323,7 +323,7 @@ Threads.@threads :static for j in 2:N+1
 end
 ```
 
-In `multigrid.jl`, a keyword argument `smoother=redblack_step!` was added to `vcycle!`. Both pre- and post-smoothing call the selected function, and the same function is passed to each recursive V-cycle. Existing calls without the keyword continue to select the sequential smoother. Restriction, prolongation, residual calculation and solution correction were unchanged in this milestone.
+In `src/cpu/multigrid.jl`, a keyword argument `smoother=redblack_step!` was added to `vcycle!`. Both pre- and post-smoothing call the selected function, and the same function is passed to each recursive V-cycle. Existing calls without the keyword continue to select the sequential smoother. Restriction, prolongation, residual calculation and solution correction were unchanged in this milestone.
 
 ## Numerical verification
 
@@ -368,7 +368,7 @@ The initial largest-grid measurements are retained below as a record of the expl
 
 ## Scheduling-overhead investigation
 
-An empty-loop benchmark (`benchmark_thread_overhead.jl`) measured the elapsed time of one `Threads.@threads` loop over 2047 iterations with `nothing` as the body. After warm-up, 100 repetitions were recorded for each thread count. The static variant (`benchmark_thread_overhead_static.jl`) changed only the scheduling option. These measurements include task scheduling and synchronization, but do not isolate a particular operating-system or runtime mechanism.
+An empty-loop benchmark (`benchmarks/benchmark_thread_overhead.jl`) measured the elapsed time of one `Threads.@threads` loop over 2047 iterations with `nothing` as the body. After warm-up, 100 repetitions were recorded for each thread count. The static variant (`benchmarks/benchmark_thread_overhead_static.jl`) changed only the scheduling option. These measurements include task scheduling and synchronization, but do not isolate a particular operating-system or runtime mechanism.
 
 | Threads | Dynamic median (ms) | Static median (ms) | Dynamic max (ms) | Static max (ms) |
 | :-- | ---: | ---: | ---: | ---: |
@@ -400,7 +400,7 @@ A V-cycle beginning on $N=2^k-1$ has $k-1$ non-coarsest grid levels. With two pr
 
 The close agreement supports using sequential smoothing on coarse grids. This model is approximate: an empty loop and an actual stencil do not necessarily have the same scheduling cost, and medians of individual operations cannot generally be summed to obtain a median total.
 
-The adaptive smoother (`redblack_adaptive.jl`) selects sequential or static-threaded smoothing according to the current grid dimension and Julia thread count. Thresholds were chosen empirically from the exploratory measurements, not optimized over all possible values.
+The adaptive smoother (`src/cpu/redblack_adaptive.jl`) selects sequential or static-threaded smoothing according to the current grid dimension and Julia thread count. Thresholds were chosen empirically from the exploratory measurements, not optimized over all possible values.
 
 | Julia threads | Minimum $N$ for static threading |
 |---:|---:|
@@ -439,7 +439,7 @@ For the largest grid ($N=2047$), there are ten smoothing levels and 80 fully thr
 
 ## Controlled comparative benchmark
 
-The final experiment (`benchmark_adaptive.jl`) compares all four methods in the same Julia process for each thread count and grid size. Each method is warmed up, the order of execution rotates across 10 repetitions, and the solution is reset to zero before each timed operation. For V-cycle timing, `GC.gc()` is requested outside the timed region before each measurement. Garbage collection that occurs inside a timed call remains part of the runtime. Median and minimum elapsed times are retained. Smoothing and V-cycle timings are recorded separately.
+The final experiment (`benchmarks/benchmark_adaptive.jl`) compares all four methods in the same Julia process for each thread count and grid size. Each method is warmed up, the order of execution rotates across 10 repetitions, and the solution is reset to zero before each timed operation. For V-cycle timing, `GC.gc()` is requested outside the timed region before each measurement. Garbage collection that occurs inside a timed call remains part of the runtime. Median and minimum elapsed times are retained. Smoothing and V-cycle timings are recorded separately.
 
 The new measurements reduce the obvious timing anomalies observed in the initial experiments; for example, the one-thread adaptive V-cycle, which uses only the sequential smoother, has speedups near unity at all six grid sizes. Timing variability remains, and the effect of forcing garbage collection outside the measured interval means these are controlled single-operation timings rather than sustained solver throughput.
 
@@ -750,13 +750,13 @@ Run the following commands from the M466 repository root:
 
 ```bash
 cd project
-julia --project=.. --threads=1 validate_solver.jl
-julia --project=.. --threads=1 benchmark_cpu.jl
-julia --project=.. --threads=1 profile_cpu.jl
-julia --project=.. --threads=1 benchmark_components.jl
+julia --project=.. --threads=1 tests/validate_solver.jl
+julia --project=.. --threads=1 benchmarks/benchmark_cpu.jl
+julia --project=.. --threads=1 benchmarks/profile_cpu.jl
+julia --project=.. --threads=1 benchmarks/benchmark_components.jl
 ```
 
-For the tree-format profile, the final reporting statement in `profile_cpu.jl` is:
+For the tree-format profile, the final reporting statement in `benchmarks/profile_cpu.jl` is:
 
 ```julia
 Profile.print(format=:tree, mincount=50, maxdepth=12)
@@ -765,24 +765,24 @@ Profile.print(format=:tree, mincount=50, maxdepth=12)
 The M2.2 test and benchmark commands, run from `project/`, are:
 
 ```bash
-julia --project=.. --threads=4 test_redblack_threaded.jl
-julia --project=.. --threads=4 test_vcycle_threaded.jl
+julia --project=.. --threads=4 tests/test_redblack_threaded.jl
+julia --project=.. --threads=4 tests/test_vcycle_threaded.jl
 
 for t in 4 8 16 32; do
-    julia --project=.. --threads=$t test_vcycle_adaptive.jl
+    julia --project=.. --threads=$t tests/test_vcycle_adaptive.jl
 done
 
 mkdir -p results
 for t in 1 2 4 8 16 32; do
-    julia --project=.. --threads=$t benchmark_threaded.jl \
+    julia --project=.. --threads=$t benchmarks/benchmark_threaded.jl \
         | tee results/thread_scaling_${t}.txt
-    julia --project=.. --threads=$t benchmark_static.jl \
+    julia --project=.. --threads=$t benchmarks/benchmark_static.jl \
         | tee results/thread_scaling_static_${t}.txt
-    julia --project=.. --threads=$t benchmark_thread_overhead.jl \
+    julia --project=.. --threads=$t benchmarks/benchmark_thread_overhead.jl \
         | tee results/thread_overhead_${t}.txt
-    julia --project=.. --threads=$t benchmark_thread_overhead_static.jl \
+    julia --project=.. --threads=$t benchmarks/benchmark_thread_overhead_static.jl \
         | tee results/thread_overhead_static_${t}.txt
-    julia --project=.. --threads=$t benchmark_adaptive.jl \
+    julia --project=.. --threads=$t benchmarks/benchmark_adaptive.jl \
         | tee results/thread_scaling_adaptive_${t}.txt
 done
 ```
@@ -792,17 +792,17 @@ The original experiments were executed in separate batches; the combined loop ab
 The M2.3 validation and benchmark commands, run from `project/`, are:
 
 ```bash
-julia --project=.. --threads=1 test_inplace.jl
-julia --project=.. --threads=1 test_workspace.jl
-julia --project=.. --threads=1 test_vcycle_workspace.jl
+julia --project=.. --threads=1 tests/test_inplace.jl
+julia --project=.. --threads=1 tests/test_workspace.jl
+julia --project=.. --threads=1 tests/test_vcycle_workspace.jl
 for t in 1 2 8 32; do
-    julia --project=.. --threads=$t test_workspace_adaptive.jl || break
+    julia --project=.. --threads=$t tests/test_workspace_adaptive.jl || break
 done
 
-julia --project=.. --threads=1 benchmark_workspace.jl
-./run_workspace_benchmark.sh
-julia --project=.. --threads=1 benchmark_workspace_solver.jl
-./run_workspace_solver_benchmark.sh
+julia --project=.. --threads=1 benchmarks/benchmark_workspace.jl
+./scripts/run_workspace_benchmark.sh
+julia --project=.. --threads=1 benchmarks/benchmark_workspace_solver.jl
+./scripts/run_workspace_solver_benchmark.sh
 
 mkdir -p docs/data
 awk 'FNR == 1 && NR != 1 {next} {print}' \

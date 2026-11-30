@@ -6,10 +6,10 @@ using LinearAlgebra
 using Statistics
 using Printf
 
-include("operator.jl")
-include("redblack.jl")
-include("residual.jl")
-include("multigrid.jl")
+include("../src/cpu/operator.jl")
+include("../src/cpu/redblack.jl")
+include("../src/cpu/residual.jl")
+include("../src/cpu/multigrid.jl")
 
 BLAS.set_num_threads(1)
 

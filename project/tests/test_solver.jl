@@ -5,10 +5,10 @@
 using LinearAlgebra
 using Printf
 
-include("operator.jl")
-include("redblack.jl")
-include("residual.jl")
-include("multigrid.jl")
+include("../src/cpu/operator.jl")
+include("../src/cpu/redblack.jl")
+include("../src/cpu/residual.jl")
+include("../src/cpu/multigrid.jl")
 
 function test_multigrid(N; tol=1e-8, maxcycles=50)
 

@@ -1,6 +1,6 @@
 using Test
 
-include("multigrid_workspace.jl")
+include("../src/cpu/multigrid_workspace.jl")
 
 @testset "Multigrid workspace" begin
 

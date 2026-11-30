@@ -426,7 +426,7 @@ function vcycle!(u, f, h; nu1=2, nu2=2)
 end
 ```
 
-The full implementations of `restrict_full_weighting` and `prolong_bilinear` reside in `multigrid.jl`. The algorithm operates on arrays, and all levels are currently computed on the CPU.
+The full implementations of `restrict_full_weighting` and `prolong_bilinear` reside in `src/cpu/multigrid.jl`. The algorithm operates on arrays, and all levels are currently computed on the CPU.
 
 # Implementation and testing
 
@@ -436,13 +436,13 @@ The Phase 1 source files are organized as follows:
 
 | File | Responsibility |
 |---|---|
-| `grid.jl` | Initial grid experiments and data layout |
-| `operator.jl` | Matrix-free five-point operator |
-| `redblack.jl` | Red-black relaxation and standalone iteration |
-| `residual.jl` | Residual and relative-residual evaluation |
-| `multigrid.jl` | Restriction, prolongation, and recursive V-cycle |
-| `test_solver.jl` | Automated grid-size convergence tests |
-| `validate_solver.jl` | Comparison with an independent sparse direct solve |
+| `src/cpu/grid.jl` | Initial grid experiments and data layout |
+| `src/cpu/operator.jl` | Matrix-free five-point operator |
+| `src/cpu/redblack.jl` | Red-black relaxation and standalone iteration |
+| `src/cpu/residual.jl` | Residual and relative-residual evaluation |
+| `src/cpu/multigrid.jl` | Restriction, prolongation, and recursive V-cycle |
+| `tests/test_solver.jl` | Automated grid-size convergence tests |
+| `tests/validate_solver.jl` | Comparison with an independent sparse direct solve |
 
 The solution is stored as a $(N+2)\times(N+2)$ `Float64` array including boundary values. The right-hand side and residual are $N\times N$ interior arrays. This representation makes stencil neighbor access straightforward and enforces the zero boundary conditions through unchanged boundary entries.
 
@@ -578,8 +578,8 @@ Comparisons should report the same discretized problem and convergence criterion
 The Julia implementation is maintained in the `M466/project` directory. The convergence and validation results can be reproduced by running the corresponding scripts from that directory with the repository's Julia environment:
 
 ```{.bash}
-julia --project=.. test_solver.jl
-julia --project=.. validate_solver.jl
+julia --project=.. tests/test_solver.jl
+julia --project=.. tests/validate_solver.jl
 ```
 
 The report is authored in Quarto Markdown and can be rendered from `M466/project/docs` using:
