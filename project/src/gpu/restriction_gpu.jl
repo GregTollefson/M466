@@ -29,7 +29,7 @@ function restriction_kernel!(rc, r, Nc)
 end
 
 
-function restrict_full_weighting_gpu!(rc, r)
+function restrict_full_weighting_gpu!(rc, r; threads=(32, 8))
 
     N = size(r, 1)
     Nc = (N - 1) ÷ 2
@@ -38,7 +38,6 @@ function restrict_full_weighting_gpu!(rc, r)
     @assert size(r) == (N, N)
     @assert size(rc) == (Nc, Nc)
 
-    threads = (32, 8)
 
     blocks = (
         cld(Nc, threads[1]),

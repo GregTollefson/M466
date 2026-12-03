@@ -29,7 +29,7 @@ function residual_kernel!(r, u, f, invh2, N)
 end
 
 
-function compute_residual_gpu!(r, u, f, h)
+function compute_residual_gpu!(r, u, f, h; threads=(32, 8))
 
     N = size(f, 1)
 
@@ -39,7 +39,6 @@ function compute_residual_gpu!(r, u, f, h)
 
     invh2 = 1 / h^2
 
-    threads = (32, 8)
 
     blocks = (
         cld(N, threads[1]),

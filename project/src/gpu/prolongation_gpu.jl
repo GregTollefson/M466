@@ -54,7 +54,7 @@ function prolongation_kernel!(ef, ec, Nf)
 end
 
 
-function prolong_bilinear_gpu!(ef, ec)
+function prolong_bilinear_gpu!(ef, ec; threads=(32, 8))
 
     Nc = size(ec, 1) - 2
     Nf = 2*Nc + 1
@@ -63,7 +63,6 @@ function prolong_bilinear_gpu!(ef, ec)
     @assert size(ec) == (Nc+2, Nc+2)
     @assert size(ef) == (Nf, Nf)
 
-    threads = (32, 8)
 
     blocks = (
         cld(Nf, threads[1]),

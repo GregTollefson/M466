@@ -1,0 +1,85 @@
+# Milestone 2.4.4: Comparative GPU component benchmarking and launch tuning
+
+## Objectives and experimental design
+
+M2.4.4 measures the performance of the three newly validated CUDA components and evaluates launch geometry for all five GPU components. Experiments were executed on December 3, 2026 using Julia 1.10.14, Float64 arithmetic, 16 Julia threads, and the NVIDIA GeForce RTX 5090. The CPU reference for residual, restriction and prolongation is the serial, preallocated in-place implementation from M2.3; setting Julia to 16 threads does not parallelize these reference routines.
+
+All measurements use host wall-clock timing around a warmed-up operation, including CUDA synchronization for GPU measurements. Allocation, compilation and explicit host-device transfers are excluded from the timed regions. These measurements therefore represent synchronized operation latency rather than isolated kernel time. Ten repetitions are retained per combination, together with aggregate statistics. No hardware performance counters were collected.
+
+## CPU/GPU component benchmark
+
+The fixed $(32,8)$ block configuration was used for fine-grid interior dimensions $N=3,7,15,31,63,127,255,511,1023,2047,4095$. Residual and prolongation write $N^2$ output elements; restriction writes $((N-1)/2)^2$ elements. Inputs and outputs are preallocated. The CPU residual is copied to the GPU outside the measured region before benchmarking restriction so that the two restriction implementations receive identical inputs. All 33 component/grid comparisons passed the numerical checks and reported zero maximum absolute error for the sampled arrays.
+
+![Median CPU and GPU component latency. Both axes are logarithmic.](figures/m244_component_latency.png){#fig-m244-latency width=95%}
+
+![Component speedup relative to serial in-place CPU execution. Values above one favor the GPU.](figures/m244_component_speedup.png){#fig-m244-speedup width=95%}
+
+| Fine-grid $N$ | Residual speedup | Restriction speedup | Prolongation speedup |
+|---:|---:|---:|---:|
+| 63 | 0.05 | 0.04 | 0.09 |
+| 127 | 0.14 | 0.15 | 0.33 |
+| 255 | 0.82 | 0.46 | 1.58 |
+| 511 | 3.31 | 1.95 | 6.75 |
+| 1023 | 10.91 | 8.89 | 17.53 |
+| 2047 | 45.94 | 29.31 | 33.07 |
+| 4095 | 38.19 | 37.30 | 45.59 |
+
+Speedup is the CPU median runtime divided by the GPU median runtime. The first tested GPU-favorable dimension is $N=255$ for prolongation and $N=511$ for residual and restriction. These are sampled crossover points, not exact thresholds. The largest observed residual speedup is 45.94 at $N=2047$; restriction and prolongation reach 37.30 and 45.59, respectively, at $N=4095$. CPU runtime increases sharply from $N=1023$ to $2047$; a change in cache effectiveness is a plausible explanation but was not established by hardware measurements.
+
+At small grids the synchronized GPU latency is typically around 20–28 microseconds, with notable exceptions. At $N=3$ restriction, the ten measurements range from 46.248 to 126.491 microseconds (median 84.270); at $N=31$ residual they range from 37.359 to 329.123 microseconds (median 85.485). These are not simply single isolated outliers. Coarse-level launch overhead is therefore important, but a CPU/GPU switching strategy would also have to account for data transfer costs. These timings alone do not establish such a strategy.
+
+## Parameterized launches and regression testing
+
+All five CUDA wrappers now accept the optional keyword `threads=(32, 8)`. The original default is preserved and only the launch wrappers were modified; the numerical kernel bodies are unchanged. The seven pre-existing GPU regression scripts were reported passing after this refactor. The new `tests/test_launch_config_gpu.jl` exercises the five components on five grids ($N=3,31,63,127,511$) using seven block configurations, for 175 component/grid/block combinations and 770 passing assertions. Tests check numerical equivalence to CPU references, finite output, input preservation and, where applicable, unchanged boundary values and output dimensions.
+
+| Block shape | Threads per block | Warps per block |
+|:--|---:|---:|
+| (8, 8) | 64 | 2 |
+| (16, 8) | 128 | 4 |
+| (32, 4) | 128 | 4 |
+| (16, 16) | 256 | 8 |
+| (32, 8) | 256 | 8 |
+| (64, 4) | 256 | 8 |
+| (32, 16) | 512 | 16 |
+
+Julia's column-major storage motivates mapping the first array dimension to the CUDA x coordinate. Warp-aligned block widths may favor contiguous memory accesses; the experiment does not directly measure coalescing or occupancy.
+
+## Comparative launch benchmark
+
+The launch benchmark evaluates all five components, seven block geometries and eight fine-grid dimensions ($N=3,31,127,255,511,1023,2047,4095$), for 280 aggregate observations and 2,800 individual timing measurements. Each configuration is warmed up and checked against the default GPU configuration on the same input; every comparison passed the specified `rtol=1e-12`, `atol=1e-12` tolerance. Configurations rotate in execution order across ten rounds. The solution array is restored before each red-black sweep, outside the timed region. The red-black wrapper executes both color passes; its archived `output_points` field counts the padded array, not the number of interior updates.
+
+![All measured launch speedups against the (32, 8) default. Each cell is a ratio of medians; red denotes slower and blue faster.](figures/m244_launch_heatmap.png){#fig-m244-launch width=90%}
+
+The default has the lowest observed median in 10 of 40 component/grid cases; its runtime is no more than 5% above the fastest tested median in 25 cases and no more than 10% above it in 29 cases. The table reports the largest observed runtime reduction for each component over the tested grid sizes, calculated as $100(1-t_{best}/t_{default})$.
+
+| Component | $N$ | Best block | Default median (ms) | Best median (ms) | Reduction (%) |
+|:--|---:|:--|---:|---:|---:|
+| Operator | 2047 | (16, 8) | 0.112778 | 0.076270 | 32.37 |
+| Red-black | 3 | (32, 16) | 0.031672 | 0.023205 | 26.73 |
+| Residual | 127 | (32, 4) | 0.019423 | 0.017073 | 12.10 |
+| Restriction | 511 | (32, 16) | 0.035791 | 0.022419 | 37.36 |
+| Prolongation | 511 | (16, 8) | 0.034114 | 0.027699 | 18.80 |
+
+At $N=4095$, the default wins for operator, residual and prolongation. The maximum improvements for red-black and restriction are only 0.82% and 0.33%, respectively. No single alternative block wins consistently across the kernels and grid sizes.
+
+## Raw timing variability
+
+![Individual synchronized timings for three selected comparisons. The vertical scales are logarithmic and differ by panel.](figures/m244_launch_variability.png){#fig-m244-variability width=100%}
+
+| Component and grid | Block | Median (μs) | Minimum (μs) | Maximum (μs) | Sample SD (μs) |
+|:--|:--|---:|---:|---:|---:|
+| Restriction, 511 | (32, 8) | 35.791 | 20.036 | 252.478 | 70.581 |
+| Restriction, 511 | (32, 16) | 22.419 | 20.037 | 320.385 | 93.323 |
+| Operator, 2047 | (32, 8) | 112.778 | 55.789 | 273.019 | 68.048 |
+| Operator, 2047 | (16, 8) | 76.270 | 56.484 | 202.697 | 49.337 |
+| Prolongation, 2047 | (32, 8) | 60.076 | 55.235 | 80.514 | 9.211 |
+| Prolongation, 2047 | (32, 16) | 51.230 | 44.707 | 59.458 | 4.516 |
+
+The large apparent restriction and operator gains coincide with substantial timing variability and nearly identical minimum runtimes. This limits the evidence that the improvements arise from block geometry alone. By contrast, $(32,16)$ prolongation at $N=2047$ reduces the median by 14.72%, has a smaller sample standard deviation and is faster in nine of the ten rounds. This is a promising follow-up, but the gain does not persist at $N=4095$. Repeated independent runs and device-event timing would help distinguish consistent effects from host scheduling, synchronization, clock variation or other runtime effects. Selection of the lowest sample median from seven alternatives can also exaggerate the apparent benefit.
+
+## M2.4.4 conclusions
+
+Retain $(32,8)$ as the default for all five CUDA components in M2.5. The launch study supports this as a practical, robust choice for the tested workload, not a proof that the configuration is universally optimal. Adaptive block selection is deferred. The priority is now GPU-resident workspace management, coarse-grid solution, correction, recursive V-cycle integration and convergence validation. Component acceleration is not a complete-solver speedup; that comparison requires equivalent convergence criteria and a full solver experiment.
+
+The four archived CSVs contain 33 component summaries, 330 component timing pairs, 280 launch summaries and 2,800 launch timings. All groups contain ten repetitions; aggregate medians were independently reproduced from the raw CSVs to floating-point precision. The static plots can be regenerated without GPU access.
+

@@ -28,7 +28,7 @@ function apply_operator_kernel!(Au, u, invh2, N)
 end
 
 
-function apply_operator_gpu!(Au, u, h)
+function apply_operator_gpu!(Au, u, h; threads=(32, 8))
 
     N = size(u, 1) - 2
 
@@ -37,7 +37,6 @@ function apply_operator_gpu!(Au, u, h)
 
     invh2 = 1 / h^2
 
-    threads = (32, 8)
     blocks = (
         cld(N, threads[1]),
         cld(N, threads[2])

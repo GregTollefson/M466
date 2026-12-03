@@ -32,7 +32,7 @@ function redblack_kernel!(u, f, h2, N, color)
 end
 
 
-function redblack_step_gpu!(u, f, h)
+function redblack_step_gpu!(u, f, h; threads=(32, 8))
 
     N = size(f, 1)
 
@@ -41,7 +41,6 @@ function redblack_step_gpu!(u, f, h)
 
     h2 = h^2
 
-    threads = (32, 8)
 
     blocks = (
         cld(N, threads[1]),
