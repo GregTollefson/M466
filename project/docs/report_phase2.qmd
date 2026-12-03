@@ -1084,7 +1084,7 @@ On December 3, 2026, all nine CPU and seven GPU regression scripts were reported
 
 ## M2.4.3 conclusions
 
-All three new standalone CUDA kernels have been validated against their CPU reference implementations on the tested grids. Together with the previously validated Poisson operator and red-black smoother, these provide the core computational components for a GPU-resident multigrid V-cycle. Component timings, launch tuning and comparisons belong to M2.4.4; GPU workspace management, coarse-grid solution, solution correction, integrated V-cycle and convergence validation remain to be addressed in M2.5. No new runtime, bandwidth or solver-speedup claims are made here.
+All three new standalone CUDA kernels have been validated against their CPU reference implementations on the tested grids. Together with the previously validated Poisson operator and red-black smoother, these provide the core computational components for a GPU-resident multigrid V-cycle. Component timings, launch tuning and comparisons belong to M2.4.4; GPU workspace management, coarse-grid solution, solution correction, integrated V-cycle and convergence validation are addressed in M2.4.5 and M2.4.6. No new runtime, bandwidth or solver-speedup claims are made here.
 
 # Milestone 2.4.4: Comparative GPU component benchmarking and launch tuning
 
@@ -1167,9 +1167,51 @@ The large apparent restriction and operator gains coincide with substantial timi
 
 ## M2.4.4 conclusions
 
-Retain $(32,8)$ as the default for all five CUDA components in M2.5. The launch study supports this as a practical, robust choice for the tested workload, not a proof that the configuration is universally optimal. Adaptive block selection is deferred. The priority is now GPU-resident workspace management, coarse-grid solution, correction, recursive V-cycle integration and convergence validation. Component acceleration is not a complete-solver speedup; that comparison requires equivalent convergence criteria and a full solver experiment.
+Retain $(32,8)$ as the default for all five CUDA components in M2.4.5. The launch study supports this as a practical, robust choice for the tested workload, not a proof that the configuration is universally optimal. Adaptive block selection is deferred. The priority is now GPU-resident workspace management, coarse-grid solution, correction, recursive V-cycle integration and convergence validation. Component acceleration is not a complete-solver speedup; that comparison requires equivalent convergence criteria and a full solver experiment.
 
 The four archived CSVs contain 33 component summaries, 330 component timing pairs, 280 launch summaries and 2,800 launch timings. All groups contain ten repetitions; aggregate medians were independently reproduced from the raw CSVs to floating-point precision. The static plots can be regenerated without GPU access.
+
+# Milestone 2.4.5: GPU-resident multigrid V-cycle
+
+## Implementation and numerical validation
+
+The complete recursive V-cycle integrates the CUDA red-black smoother, fused residual, full-weighting restriction and bilinear prolongation. A GPU workspace mirrors the M2.3 CPU workspace, with preallocated residual, restricted residual, padded coarse correction and fine correction arrays at each non-coarsest level. The fine-grid correction and direct one-unknown coarse solve are additional CUDA kernels. Julia manages recursion on the host while grid arrays remain device-resident; coarse corrections are reset to zero on each visit. The existing default block shape $(32,8)$ is retained. The coarsest solve assumes homogeneous Dirichlet boundaries.
+
+The new `tests/test_vcycle_gpu.jl` was reported passing all 308 assertions, including CPU/GPU equivalence, workspace reuse, boundary preservation, launch configurations and residual reduction. Scalar GPU indexing is disabled during validation. All 50 aggregate benchmark observations report zero maximum absolute solution difference at recorded precision and equivalent relative residuals across the five implementations. This is evidence for agreement on the tested inputs, not a guarantee of bitwise equivalence on arbitrary problems.
+
+## Experimental procedure
+
+The experiment used Julia 1.10.14, 16 Julia threads, NVIDIA GeForce RTX 5090, Float64 arithmetic, ten repetitions per method and grid, and two pre- and two post-smoothing sweeps. The original allocating CPU V-cycle, serial preallocated CPU workspace, CPU workspace with adaptive threading, GPU-resident V-cycle and transfer-inclusive GPU V-cycle were compared. Workspace construction and compilation are excluded. GPU timings include synchronization; the transfer-inclusive case additionally copies inputs to the device and the resulting solution back to the host using preallocated buffers. The CSV contains medians and minima, not raw timing replicates. Speedups use ratios of medians.
+
+![Complete V-cycle latency on logarithmic axes.](figures/m245_vcycle_latency.png){#fig-m245-latency width=95%}
+
+![Speedup against the original CPU implementation.](figures/m245_speedup_baseline.png){#fig-m245-base width=95%}
+
+![GPU speedup against the fastest CPU median at each grid size.](figures/m245_speedup_best_cpu.png){#fig-m245-best width=95%}
+
+| $N$ | CPU baseline (ms) | Best CPU (ms) | GPU resident (ms) | GPU transfer (ms) | Resident vs. baseline | Resident vs. best CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 63 | 0.081 | 0.037 | 0.729 | 0.882 | 0.11 | 0.05 |
+| 127 | 0.240 | 0.125 | 0.779 | 1.055 | 0.31 | 0.16 |
+| 255 | 0.885 | 0.527 | 0.933 | 1.336 | 0.95 | 0.56 |
+| 511 | 3.373 | 2.058 | 1.073 | 1.769 | 3.14 | 1.92 |
+| 1023 | 15.401 | 7.460 | 1.339 | 3.071 | 11.50 | 5.57 |
+| 2047 | 71.176 | 26.160 | 1.399 | 8.516 | 50.87 | 18.70 |
+
+The first sampled grid favorable to the GPU, even with transfers, is $N=511$ (261,121 unknowns). At $N=2047$ (4,190,209 unknowns), the GPU-resident V-cycle is 50.87 times faster than the original CPU V-cycle and 18.70 times faster than the fastest measured CPU method. Between $N=511$ and $N=2047$, the number of unknowns increases by 16.05 times, while resident GPU latency increases from 1.073 to 1.399 ms (30.4%). This is consistent with fixed launch overhead and increasing device utilization, but hardware counters were not collected and the observed scaling should not be extrapolated indefinitely.
+
+![GPU-resident and transfer-inclusive execution times.](figures/m245_transfer_latency.png){#fig-m245-transfer width=95%}
+
+At $N=2047$, including transfers increases the median from 1.399 to 8.516 ms. The difference of 7.117 ms represents 83.6% of the transfer-inclusive median. This is an estimate of additional overhead from two separate timing medians, not a direct profile of transfer time. Even with transfers, the GPU is 3.07 times faster than the best CPU method at this grid size. For repeated V-cycles, the measured gap motivates retaining the solution, source term and workspace on the device between iterations.
+
+![Relative residual after one V-cycle; all methods overlap.](figures/m245_relative_residual.png){#fig-m245-residual width=95%}
+
+The relative residual after the first V-cycle approaches 0.0689 at larger grid sizes, corresponding to about 93.1% initial residual reduction from a zero initial approximation. It does not establish a constant reduction factor for later cycles. Full convergence to the Phase 1 tolerance of $10^{-8}$, including residual norm reductions and the associated synchronization, must be measured in the next solver milestone.
+
+## M2.4.5 conclusions
+
+The GPU-resident workspace and complete V-cycle deliver numerical agreement with the CPU and substantial measured acceleration at large grid sizes. The results quantify V-cycle latency, not time to convergence. The next milestone (M2.4.6) will integrate residual-based stopping, validate the full GPU solver against CPU and independent discrete references, and benchmark complete solves using equivalent stopping criteria.
+
 
 # Revised Phase 2 roadmap
 
@@ -1183,7 +1225,8 @@ The four archived CSVs contain 33 component summaries, 330 component timing pair
 | M2.4.2 | Red-black Gauss–Seidel CUDA kernels | Experiments and analysis complete |
 | M2.4.3 | Fused residual, restriction and prolongation CUDA kernels | Implementation and validation complete |
 | M2.4.4 | Comparative GPU component benchmarking and launch tuning | Experiments and analysis complete |
-| M2.5 | Complete GPU-resident multigrid V-cycle | Planned |
+| M2.4.5 | Complete GPU-resident multigrid V-cycle | Experiments and analysis complete |
+| M2.4.6 | Complete GPU multigrid solver and convergence benchmarking | Planned |
 | M2.6 | Comparative numerical and performance analysis | Planned |
 | M2.7 | Final report and reproducibility review | Planned |
 
@@ -1332,6 +1375,18 @@ python3 docs/plot_m244.py
 
 The archived December 3 CSVs are already supplied in `docs/data/`. The figures can be regenerated using Python, pandas, NumPy and Matplotlib without running the Julia benchmarks. Fresh benchmark measurements should not overwrite archived report data unless the static tables and discussion are updated accordingly.
 
+For M2.4.5, from `project/`:
+
+```bash
+julia --project=.. --threads=16 tests/test_vcycle_gpu.jl
+julia --project=.. --threads=16 benchmarks/benchmark_vcycle_gpu.jl
+mkdir -p docs/data
+cp results/m245_vcycle_gpu_t16.csv docs/data/
+python3 docs/plot_m245.py
+```
+
+The archived CSV contains 50 aggregate observations. The five static plots can be regenerated without CUDA using Python, pandas, NumPy and Matplotlib. The report table is static and must be updated if new benchmark data replace the archive.
+
 To render this report from `project/` using Quarto:
 
 ```bash
@@ -1340,4 +1395,4 @@ quarto render docs/report_phase2.qmd --to html
 quarto render docs/report_phase2.qmd --to pdf
 ```
 
-The benchmark values in this report are transcribed or calculated from the November 29, 2026 terminal outputs. The report is intentionally static so rendering it does not trigger expensive benchmark runs. Raw timing replicates were not collected for the earlier November 29 experiments; M2.4.4 preserves raw timing data from December 3. Machine-level hardware performance counters were not collected.
+The benchmark values in this report are transcribed or calculated from the November 29 and December 3, 2026 experiments. The report is intentionally static so rendering it does not trigger expensive benchmark runs. Raw timing replicates were not collected for the earlier November 29 experiments; M2.4.4 preserves raw timing data from December 3. Machine-level hardware performance counters were not collected.
