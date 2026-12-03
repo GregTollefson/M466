@@ -777,7 +777,7 @@ The wrapper `apply_operator_gpu!` in `src/gpu/operator_gpu.jl` checks array dime
 
 ## Numerical validation
 
-The operator test uses seeded random Float64 interior values with zero boundary values and compares the GPU result against `apply_operator!` on the CPU. CUDA scalar indexing is disabled. All seven tests ($N=3,15,63,127,255,511,1023$) pass with zero maximum absolute error and zero reported relative maximum error. The subsequent benchmark validates eight larger-range configurations, again with zero error. The reported relative error is $\|A_hu_{\rm GPU}-A_hu_{\rm CPU}\|_\infty/\max(\|A_hu_{\rm CPU}\|_\infty,\epsilon)$, where the infinity norm here denotes the maximum absolute **entry** and $\epsilon$ is the Float64 machine epsilon. This is numerical agreement for the tested arrays, not a proof of agreement for every floating-point input or an independent discretization-error test.
+The operator test uses seeded random Float64 interior values with zero boundary values and compares the GPU result against `apply_operator!` on the CPU. CUDA scalar indexing is disabled. All seven tests ($N=3,15,63,127,255,511,1023$) pass with zero maximum absolute error and zero reported relative maximum error. The subsequent benchmark validates eight larger-range configurations, again with zero error. The reported relative error is $\|A_hu_{\mathrm{GPU}}-A_hu_{\mathrm{CPU}}\|_\infty/\max(\|A_hu_{\mathrm{CPU}}\|_\infty,\epsilon)$, where the infinity norm here denotes the maximum absolute **entry** and $\epsilon$ is the Float64 machine epsilon. This is numerical agreement for the tested arrays, not a proof of agreement for every floating-point input or an independent discretization-error test.
 
 ## Benchmark methodology
 
@@ -809,8 +809,8 @@ The smallest grids favor the CPU: the GPU-resident times remain approximately 0.
 For each mode, speedup is the ratio of the median CPU time to the median GPU time:
 
 $$
-S_{\rm resident}=\frac{T_{\rm CPU}}{T_{\rm resident}},\qquad
-S_{\rm transfer}=\frac{T_{\rm CPU}}{T_{\rm transfer}}.
+S_{\mathrm{resident}}=\frac{T_{\mathrm{CPU}}}{T_{\mathrm{resident}}},\qquad
+S_{\mathrm{transfer}}=\frac{T_{\mathrm{CPU}}}{T_{\mathrm{transfer}}}.
 $$
 
 ![GPU speedup relative to the in-place single-threaded CPU operator; the horizontal line indicates equal runtime.](figures/m241_speedup.png){width=90%}
@@ -824,7 +824,7 @@ The transfer-inclusive mode is slower than the CPU at every measured dimension. 
 The stencil logically reads five Float64 values and writes one Float64 value for each output point. Counting these accesses gives $48N^2$ bytes of logical work. For a median runtime $T$ in seconds, the effective logical bandwidth is
 
 $$
-B_{\rm eff}=\frac{48N^2}{10^9 T}\quad\text{GB/s}.
+B_{\mathrm{eff}}=\frac{48N^2}{10^9 T}\quad\text{GB/s}.
 $$
 
 | $N$ | CPU (GB/s) | Resident GPU (GB/s) |
@@ -947,7 +947,7 @@ Elapsed wall-clock times are recorded using `time_ns()`. The GPU call includes b
 
 The first measured GPU advantage over both serial and adaptive CPU implementations occurs at $N=255$ (65,025 interior points). The observed transition is bracketed by $N=127$ and $N=255$; no intermediate dimensions were measured. The small-grid GPU time is consistent with launch and host synchronization overhead being substantial relative to the stencil work. The static threaded CPU path likewise has substantial small-grid scheduling overhead; the adaptive implementation avoids that overhead by selecting the serial path. These mechanisms are plausible interpretations, not separately instrumented timings.
 
-GPU speedup relative to a particular CPU implementation is defined as $S=T_{\rm CPU}/T_{\rm GPU}$, where both times are medians from the same experiment.
+GPU speedup relative to a particular CPU implementation is defined as $S=T_{\mathrm{CPU}}/T_{\mathrm{GPU}}$, where both times are medians from the same experiment.
 
 | $N$ | GPU / serial | GPU / static | GPU / adaptive | GPU (MUPS) |
 |---:|---:|---:|---:|---:|
@@ -968,7 +968,7 @@ The maximum measured GPU speedup relative to the serial CPU is 66.27 at $N=2047$
 Throughput is measured as millions of interior grid-point updates per second (MUPS), counting a point once across the two color passes:
 
 $$
-P=\frac{N^2}{10^6T_{\rm seconds}}=\frac{N^2}{1000T_{\rm ms}}.
+P=\frac{N^2}{10^6T_{\mathrm{seconds}}}=\frac{N^2}{1000T_{\mathrm{ms}}}.
 $$
 
 ![Median update throughput for the four implementations. Both axes are logarithmic.](figures/m242_throughput.png){width=90%}
