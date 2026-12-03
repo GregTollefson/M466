@@ -1,0 +1,1693 @@
+---
+title: "Geometric Multigrid Solution of the Two-Dimensional Poisson Equation"
+subtitle: "M466 Numerical Analysis Project — Mathematical Formulation, CPU Optimization and CUDA Acceleration"
+date: "2026-12-03"
+abstract: >
+  This project develops a matrix-free geometric multigrid solver for the
+  two-dimensional Poisson equation with homogeneous Dirichlet boundary
+  conditions and evaluates its numerical correctness and computational
+  performance. The method combines a five-point finite-difference stencil,
+  red-black Gauss–Seidel smoothing, full-weighting restriction and bilinear
+  prolongation in a recursive V-cycle. An independent sparse direct solve
+  verifies the CPU reference implementation. CPU profiling motivates
+  adaptive multithreading and preallocated workspace, followed by custom
+  CUDA kernels, a GPU-resident V-cycle and a complete residual-controlled
+  GPU solver. In the final double-precision experiment, all five tested
+  implementations converge in seven V-cycles for interior grid dimensions
+  from 7 through 2047. At 4,190,209 unknowns, the GPU-resident median solve
+  time is 13.070 ms, compared with 679.436 ms for the original CPU
+  implementation and 228.468 ms for the fastest tested CPU method.
+  The corresponding speedups are 51.98 and 17.48, with no observed
+  warm-up solution difference. Including input and output transfers,
+  the GPU is 11.30 times faster than the fastest tested CPU method.
+  The results illustrate how algorithmic efficiency and implementation
+  efficiency complement each other.
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+  pdf:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    geometry:
+      - margin=1in
+    colorlinks: true
+execute:
+  enabled: false
+---
+
+# Introduction
+
+This project investigates the numerical solution of the two-dimensional Poisson equation using geometric multigrid. Its motivation is both mathematical and computational: an efficient iterative method should reduce the number of operations required to solve the discretized equations, while an efficient implementation should make effective use of the available hardware.
+
+The first phase derives the discrete equations, develops a matrix-free Julia reference solver, and verifies convergence and numerical correctness against an independently assembled sparse system. The second phase uses profiling and controlled experiments to identify computational bottlenecks, improve the CPU solver through adaptive threading and workspace reuse, and develop a complete CUDA implementation. The reference solver is retained throughout to separate performance gains from changes in the numerical method.
+
+The report first develops the mathematics, then establishes numerical correctness, then examines CPU and GPU performance at component, V-cycle and complete-solver levels. The final discussion compares the implementations using the same model problem and stopping criterion. Key benchmark methodology, validation, limitations, milestone history and reproducibility commands are retained. The comprehensive report `docs/report_final.qmd` preserves the detailed experimental record and omitted tables and figures.
+
+# Mathematical formulation
+
+## Poisson equation and boundary conditions
+
+Let the computational domain be the unit square
+
+$$
+\Omega=(0,1)\times(0,1).
+$$
+
+We seek a scalar function $u:\overline\Omega\to\mathbb R$ satisfying
+
+$$
+-\Delta u(x,y)=f(x,y),\qquad (x,y)\in\Omega,
+$$
+
+with homogeneous Dirichlet boundary conditions
+
+$$
+u(x,y)=0,\qquad (x,y)\in\partial\Omega.
+$$
+
+The Laplacian in two dimensions is
+
+$$
+\Delta u=\frac{\partial^2u}{\partial x^2}+\frac{\partial^2u}{\partial y^2}.
+$$
+
+For the reference problem and complete-solver performance experiments, the source is constant:
+
+$$
+\boxed{f(x,y)=1.}
+$$
+
+Thus the problem is $-\Delta u=1$ in the unit square, with zero solution values along all four sides.
+
+## Physical interpretation
+
+The equation can represent a steady-state temperature distribution in a thin plate with uniform internal heat generation and boundaries maintained at a fixed reference temperature. In a dimensional heat-conduction model, the governing equation would typically be $-k\Delta T=q$, where $k$ is thermal conductivity and $q$ is volumetric heat-generation rate (subject to the model's assumptions). Here these physical constants are not separately modeled: the nondimensionalized or normalized right-hand side is simply $f=1$. The computed $u(x,y)$ is therefore a scalar potential or normalized temperature field, not a temperature prediction in specified physical units.
+
+Because the boundary values are zero and the source is positive, the interior solution is positive. The largest values occur in the interior, reflecting the balance between uniform generation and loss through the boundaries.
+
+# Finite-difference discretization
+
+## Uniform grid
+
+Choose $N$ interior grid points in each coordinate direction. Including the boundary points, there are $N+2$ points per direction, with spacing
+
+$$
+\boxed{h=\frac{1}{N+1}.}
+$$
+
+The grid coordinates are
+
+$$
+x_i=ih,\quad y_j=jh,\qquad i,j=0,1,\ldots,N+1.
+$$
+
+The unknowns $u_{i,j}\approx u(x_i,y_j)$ correspond to $1\le i,j\le N$. Boundary values at indices $0$ and $N+1$ are fixed at zero. There are $N^2$ interior unknowns.
+
+## Derivation of the five-point stencil
+
+For a sufficiently smooth function, the centered second-difference approximation in the $x$ direction is
+
+$$
+\frac{\partial^2u}{\partial x^2}(x_i,y_j)
+=\frac{u_{i-1,j}-2u_{i,j}+u_{i+1,j}}{h^2}+O(h^2).
+$$
+
+Similarly,
+
+$$
+\frac{\partial^2u}{\partial y^2}(x_i,y_j)
+=\frac{u_{i,j-1}-2u_{i,j}+u_{i,j+1}}{h^2}+O(h^2).
+$$
+
+Adding the two approximations and applying the negative sign yields
+
+$$
+\boxed{
+-\Delta u(x_i,y_j)\approx
+\frac{4u_{i,j}-u_{i-1,j}-u_{i+1,j}-u_{i,j-1}-u_{i,j+1}}{h^2}.
+}
+$$
+
+Consequently, at each interior point,
+
+$$
+\boxed{
+4u_{i,j}-u_{i-1,j}-u_{i+1,j}-u_{i,j-1}-u_{i,j+1}=h^2 f_{i,j}.
+}
+$$
+
+The local truncation error of the five-point approximation is $O(h^2)$ for sufficiently smooth solutions. This describes the accuracy of the *discretization*, not the convergence tolerance of the iterative linear solver.
+
+## Linear-system formulation
+
+Collecting all interior unknowns into a vector $\mathbf u\in\mathbb R^{N^2}$ gives
+
+$$
+\boxed{A_h\mathbf u=\mathbf f.}
+$$
+
+Under a column-major ordering of the interior grid, the sparse matrix can be expressed as
+
+$$
+A_h=\frac{1}{h^2}(I_N\otimes T_N+T_N\otimes I_N),
+$$
+
+where $I_N$ is the $N\times N$ identity matrix, $\otimes$ denotes the Kronecker product, and
+
+$$
+T_N=\begin{pmatrix}
+2&-1&&&\\
+-1&2&-1&&\\
+&\ddots&\ddots&\ddots&\\
+&&-1&2&-1\\
+&&&-1&2
+\end{pmatrix}.
+$$
+
+Each row of $A_h$ contains a diagonal coefficient $4/h^2$ and up to four neighboring coefficients $-1/h^2$. The boundary values contribute no additional terms here because they are zero.
+
+For the illustrative case $N=3$, there are nine unknowns and $h=1/4$. The stencil applied to an array with only its center entry equal to one produces
+
+$$
+A_hu=\begin{pmatrix}
+0&-16&0\\
+-16&64&-16\\
+0&-16&0
+\end{pmatrix},
+$$
+
+which provides a simple implementation check.
+
+## Matrix-free application in Julia
+
+Although $A_h$ is useful for analysis and direct-solver validation, the multigrid implementation does not explicitly construct it. Instead, it applies the stencil directly to a two-dimensional array. The solution array includes its zero-valued boundary rows and columns, while the right-hand side stores interior values only.
+
+```{.julia}
+function apply_operator(u, h)
+    N = size(u, 1) - 2
+    Au = zeros(Float64, N, N)
+    for j in 2:N+1
+        for i in 2:N+1
+            Au[i-1, j-1] = (
+                4*u[i,j] - u[i-1,j] - u[i+1,j] -
+                u[i,j-1] - u[i,j+1]
+            ) / h^2
+        end
+    end
+    return Au
+end
+```
+
+The matrix-free representation stores $O(N^2)$ grid data rather than a dense $N^2\times N^2$ coefficient matrix, which would require $O(N^4)$ storage. A sparse explicit matrix also has $O(N^2)$ storage, but matrix-free application avoids assembling it.
+
+# Red-black Gauss–Seidel relaxation
+
+## Derivation of the point update
+
+Rearranging the finite-difference equation to isolate $u_{i,j}$ gives
+
+$$
+\boxed{
+u_{i,j}\leftarrow\frac14\left(
+u_{i-1,j}+u_{i+1,j}+u_{i,j-1}+u_{i,j+1}+h^2f_{i,j}\right).
+}
+$$
+
+Gauss–Seidel relaxation updates each unknown using the most recently available neighboring values. This iteration is effective at damping oscillatory, high-frequency error, but can reduce smooth, low-frequency error slowly.
+
+## Two-color ordering
+
+Define the color of a grid point by the parity of $i+j$:
+
+$$
+\text{red if }i+j\text{ is even},\qquad
+\text{black if }i+j\text{ is odd}.
+$$
+
+Every horizontal or vertical neighbor of a red point is black, and vice versa. Therefore, all red points can be updated independently of one another using the current black values. After the red pass, all black points can be updated independently using the newly computed red values.
+
+A complete red-black Gauss–Seidel sweep consists of **one red pass followed by one black pass**. The two passes must remain ordered, but updates within a pass are naturally parallelizable. This independence is the basis for the threaded CPU and CUDA implementations developed later in the project.
+
+## Julia implementation
+
+```{.julia}
+function redblack_step!(u, f, h)
+    N = size(f, 1)
+    for j in 2:N+1, i in 2:N+1
+        if iseven(i+j)
+            u[i,j] = (
+                u[i-1,j] + u[i+1,j] +
+                u[i,j-1] + u[i,j+1] +
+                h^2*f[i-1,j-1]
+            ) / 4
+        end
+    end
+    for j in 2:N+1, i in 2:N+1
+        if isodd(i+j)
+            u[i,j] = (
+                u[i-1,j] + u[i+1,j] +
+                u[i,j-1] + u[i,j+1] +
+                h^2*f[i-1,j-1]
+            ) / 4
+        end
+    end
+    return u
+end
+```
+
+The exclamation mark in `redblack_step!` follows Julia convention: the function modifies the supplied solution array in place.
+
+# Residual and error equation
+
+Let $\mathbf u^*$ denote the exact solution of the **discrete** system $A_h\mathbf u^*=\mathbf f$, and let $\mathbf u$ be the current iterate. Define the algebraic error
+
+$$
+\mathbf e=\mathbf u^*-\mathbf u
+$$
+
+and the residual
+
+$$
+\boxed{\mathbf r=\mathbf f-A_h\mathbf u.}
+$$
+
+Subtracting $A_h\mathbf u$ from $A_h\mathbf u^*=\mathbf f$ gives
+
+$$
+A_h(\mathbf u^*-\mathbf u)=\mathbf f-A_h\mathbf u,
+$$
+
+hence
+
+$$
+\boxed{A_h\mathbf e=\mathbf r.}
+$$
+
+This identity motivates coarse-grid correction: rather than directly solving the original equation again, multigrid approximates the remaining error by solving an equation driven by the residual.
+
+The stopping criterion used for the complete solves in both phases is the relative residual
+
+$$
+\boxed{\rho=\frac{\|\mathbf f-A_h\mathbf u\|_2}{\|\mathbf f\|_2}<10^{-8}.}
+$$
+
+Since $f=1$ at every interior point, $\|\mathbf f\|_2=N$. A small residual indicates that the discrete equations are nearly satisfied; it is not by itself a direct measurement of error against the continuous PDE solution.
+
+```{.julia}
+using LinearAlgebra
+
+function compute_residual(u, f, h)
+    return f - apply_operator(u, h)
+end
+
+function relative_residual(u, f, h)
+    return norm(compute_residual(u, f, h)) / norm(f)
+end
+```
+
+# Geometric multigrid
+
+## Motivation
+
+Relaxation rapidly eliminates high-frequency error on a fine grid, but the remaining smooth error may require many additional iterations. A smooth error component on a fine grid appears more oscillatory when represented on a coarser grid, where relaxation can treat it efficiently. Multigrid alternates fine-grid smoothing with coarse-grid error correction.
+
+## Nested grid hierarchy
+
+For the unit square, the coarse-grid spacing is $H=2h$. Because
+
+$$
+h=\frac{1}{N_f+1},\qquad H=\frac{1}{N_c+1},
+$$
+
+we obtain
+
+$$
+\frac{1}{N_c+1}=\frac{2}{N_f+1}
+\quad\Longrightarrow\quad
+\boxed{N_c=\frac{N_f-1}{2}.}
+$$
+
+The implementation uses grid sizes
+
+$$
+\boxed{N=2^k-1,}
+$$
+
+so repeated coarsening reaches a single interior unknown. For example,
+
+$$
+255\longrightarrow127\longrightarrow63\longrightarrow31
+\longrightarrow15\longrightarrow7\longrightarrow3\longrightarrow1.
+$$
+
+The finest grid in this example has $255^2=65{,}025$ interior unknowns and spacing $h=1/256$.
+
+## Full-weighting restriction
+
+Restriction transfers a fine-grid residual $r_h$ to a coarse-grid right-hand side $r_H$. At each coarse-grid point, the implementation takes a weighted average of the corresponding fine-grid residual and its eight neighbors:
+
+$$
+\boxed{
+(r_H)_{I,J}=\frac1{16}\left[
+4r_{i,j}
++2(r_{i-1,j}+r_{i+1,j}+r_{i,j-1}+r_{i,j+1})
++r_{i-1,j-1}+r_{i-1,j+1}+r_{i+1,j-1}+r_{i+1,j+1}
+\right],
+}
+$$
+
+where the corresponding fine-grid location is $i=2I$ and $j=2J$ in mathematical indexing (or $i=2I+1$, $j=2J+1$ in the boundary-padded Julia arrays). Residual values outside the interior are padded with zeros in this implementation.
+
+The weights can be visualized as
+
+$$
+\frac1{16}\begin{pmatrix}
+1&2&1\\
+2&4&2\\
+1&2&1
+\end{pmatrix}.
+$$
+
+## Bilinear prolongation
+
+Prolongation transfers the coarse-grid error estimate $e_H$ back to the fine grid. The coarse-grid values are injected at coincident fine-grid points. Missing fine-grid values are interpolated linearly between adjacent coarse points, with cell-center values obtained by averaging the four surrounding coarse points.
+
+In mathematical coordinates, the interpolation rules are
+
+$$
+\begin{aligned}
+(e_h)_{2I,2J}&=(e_H)_{I,J},\\
+(e_h)_{2I+1,2J}&=\tfrac12\big((e_H)_{I,J}+(e_H)_{I+1,J}\big),\\
+(e_h)_{2I,2J+1}&=\tfrac12\big((e_H)_{I,J}+(e_H)_{I,J+1}\big),\\
+(e_h)_{2I+1,2J+1}&=\tfrac14\big((e_H)_{I,J}+(e_H)_{I+1,J}
++(e_H)_{I,J+1}+(e_H)_{I+1,J+1}\big).
+\end{aligned}
+$$
+
+Boundary coarse-grid error values are taken as zero, consistent with the homogeneous Dirichlet boundary conditions. The fine-grid solution is then corrected by
+
+$$
+\boxed{\mathbf u_h\leftarrow\mathbf u_h+P_H^h\mathbf e_H.}
+$$
+
+Here $P_H^h$ denotes the prolongation operator.
+
+## The V-cycle
+
+A V-cycle recursively combines the following operations:
+
+1. Apply $\nu_1$ red-black Gauss–Seidel pre-smoothing sweeps on the current grid.
+2. Compute the fine-grid residual $r_h=f_h-A_hu_h$.
+3. Restrict the residual to the next coarser grid, $r_H=R_h^Hr_h$.
+4. Approximately solve the coarse-grid error equation $A_He_H=r_H$ by a recursive V-cycle, starting from $e_H=0$.
+5. Prolong the error estimate and correct the fine-grid solution, $u_h\leftarrow u_h+P_H^he_H$.
+6. Apply $\nu_2$ red-black Gauss–Seidel post-smoothing sweeps.
+
+The reference solver and comparative benchmarks use $\nu_1=\nu_2=2$. At the coarsest level, $N=1$, the discrete equation is $4u/h^2=f$, so it can be solved exactly as
+
+$$
+\boxed{u=\frac{h^2}{4}f.}
+$$
+
+The coarse-grid operator is rediscretized using the same five-point stencil at spacing $H=2h$; the implementation does not explicitly form a Galerkin product $RAP$.
+
+## Recursive Julia implementation
+
+```{.julia}
+function vcycle!(u, f, h; nu1=2, nu2=2)
+    N = size(f, 1)
+
+    if N == 1
+        u[2,2] = (h^2 / 4) * f[1,1]
+        return u
+    end
+
+    @assert N >= 3 && isodd(N)
+
+    for k in 1:nu1
+        redblack_step!(u, f, h)
+    end
+
+    r = compute_residual(u, f, h)
+    rc = restrict_full_weighting(r)
+
+    Nc = size(rc, 1)
+    ec = zeros(Float64, Nc+2, Nc+2)
+    vcycle!(ec, rc, 2*h; nu1=nu1, nu2=nu2)
+
+    ef = prolong_bilinear(ec[2:Nc+1, 2:Nc+1])
+    u[2:N+1, 2:N+1] .+= ef
+
+    for k in 1:nu2
+        redblack_step!(u, f, h)
+    end
+
+    return u
+end
+```
+
+The full implementations of `restrict_full_weighting` and `prolong_bilinear` reside in `src/cpu/multigrid.jl`. The reference algorithm operates on arrays and computes all levels on the CPU. Its allocating implementation is retained as the comparison baseline for the optimized methods.
+
+# Reference CPU implementation and numerical validation
+
+## Implementation and testing
+
+### Julia source organization
+
+The Phase 1 source files are organized as follows:
+
+| File | Responsibility |
+|---|---|
+| `src/cpu/grid.jl` | Initial grid experiments and data layout |
+| `src/cpu/operator.jl` | Matrix-free five-point operator |
+| `src/cpu/redblack.jl` | Red-black relaxation and standalone iteration |
+| `src/cpu/residual.jl` | Residual and relative-residual evaluation |
+| `src/cpu/multigrid.jl` | Restriction, prolongation, and recursive V-cycle |
+| `tests/test_solver.jl` | Automated grid-size convergence tests |
+| `tests/validate_solver.jl` | Comparison with an independent sparse direct solve |
+
+The solution is stored as a $(N+2)\times(N+2)$ `Float64` array including boundary values. The right-hand side and residual are $N\times N$ interior arrays. This representation makes stencil neighbor access straightforward and enforces the zero boundary conditions through unchanged boundary entries.
+
+### Small-grid verification
+
+For $N=3$, the nine-point problem was used to inspect individual red and black passes, residual values, restriction weights, and interpolation values. The exact discrete solution for $f=1$ is
+
+$$
+\mathbf U^*=\begin{pmatrix}
+0.04296875&0.0546875&0.04296875\\
+0.0546875&0.0703125&0.0546875\\
+0.04296875&0.0546875&0.04296875
+\end{pmatrix}.
+$$
+
+A complete V-cycle from zero with two pre-smoothing and two post-smoothing sweeps produced a relative residual of approximately $0.0257799347$. Repeating V-cycles reduced the residual rapidly, reaching $1.5366\times10^{-9}$ after five cycles.
+
+One implementation lesson was that coarse-grid corrections must be computed from the **current** residual. Applying an old correction to a newly converged iterate can increase the residual rather than decrease it.
+
+## Numerical results
+
+### Convergence across grid sizes
+
+All reported tests use $f=1$, homogeneous Dirichlet boundary conditions, two pre-smoothing sweeps, two post-smoothing sweeps, and the stopping tolerance $\rho<10^{-8}$.
+
+| Interior grid $N$ | Unknowns $N^2$ | V-cycles | Final relative residual |
+|---:|---:|---:|---:|
+| 3 | 9 | 5 | $1.5366\times10^{-9}$ |
+| 7 | 49 | 7 | $7.9675\times10^{-10}$ |
+| 15 | 225 | 7 | $2.8416\times10^{-9}$ |
+| 31 | 961 | 7 | $3.7687\times10^{-9}$ |
+| 63 | 3,969 | 7 | $4.0298\times10^{-9}$ |
+| 255 | 65,025 | 7 | $<10^{-8}$ (exact value not recorded) |
+
+For $N=7$ and $N=15$, the observed residual histories were:
+
+| V-cycle | $N=7$ | $N=15$ |
+|---:|---:|---:|
+| 1 | $6.4201\times10^{-2}$ | $7.4635\times10^{-2}$ |
+| 2 | $3.0806\times10^{-3}$ | $4.2362\times10^{-3}$ |
+| 3 | $1.4830\times10^{-4}$ | $2.4529\times10^{-4}$ |
+| 4 | $7.1398\times10^{-6}$ | $1.4286\times10^{-5}$ |
+| 5 | $3.4374\times10^{-7}$ | $8.3355\times10^{-7}$ |
+| 6 | $1.6549\times10^{-8}$ | $4.8664\times10^{-8}$ |
+| 7 | $7.9675\times10^{-10}$ | $2.8416\times10^{-9}$ |
+
+The cycle count remains at seven for all tested grids from $N=7$ through $N=255$, even though the number of unknowns increases from 49 to 65,025. This provides empirical evidence of nearly grid-independent convergence for this problem and parameter choice. It is not a proof of uniform convergence for arbitrary grids or source functions.
+
+### Initial CPU timings
+
+The initial automated test reported:
+
+| $N$ | Unknowns | Measured time (s) |
+|---:|---:|---:|
+| 3 | 9 | 0.000008 |
+| 7 | 49 | 0.000040 |
+| 15 | 225 | 0.000062 |
+| 31 | 961 | 0.000183 |
+| 63 | 3,969 | 0.000439 |
+
+A separate $N=255$ experiment completed seven V-cycles in approximately **0.024 s**. These values are preliminary single-run observations, not a controlled benchmark: compilation effects, timer resolution, allocation behavior, and machine load have not yet been systematically addressed. They should not be used to claim a measured asymptotic runtime or GPU speedup.
+
+For a fixed number of V-cycles, geometric multigrid with efficient per-level operations has an expected work complexity of $O(N^2)$ for an $N\times N$ grid, because the total number of grid points across successively coarsened two-dimensional levels forms a geometric series. The controlled experiments in the next section investigate this scaling with warmed-up, repeated timing measurements.
+
+### Independent direct-solver validation
+
+To check correctness independently, the $N=15$ finite-difference matrix was assembled as a sparse Kronecker sum and solved using Julia's backslash operator. This uses the same discrete mathematical problem but a separate matrix construction and numerical solution method.
+
+```{.julia}
+using LinearAlgebra, SparseArrays
+
+e = ones(N)
+T = spdiagm(-1 => -e[1:end-1],
+            0 => 2*e,
+            1 => -e[1:end-1])
+I_N = sparse(1.0I, N, N)
+A = (kron(I_N, T) + kron(T, I_N)) / h^2
+
+u_direct = A \ vec(f)
+u_mg = vec(u[2:N+1, 2:N+1])
+relative_solution_error = norm(u_mg-u_direct) / norm(u_direct)
+```
+
+The measured results were:
+
+| Quantity | Result |
+|---|---:|
+| Grid size | $N=15$ |
+| Interior unknowns | 225 |
+| Multigrid V-cycles | 7 |
+| Multigrid relative residual | $2.841605\times10^{-9}$ |
+| Direct-solver relative residual | $5.300870\times10^{-15}$ |
+| Relative difference between solutions | $2.327823\times10^{-9}$ |
+
+The relative difference is
+
+$$
+\boxed{
+\frac{\|\mathbf u_{MG}-\mathbf u_{direct}\|_2}
+{\|\mathbf u_{direct}\|_2}
+=2.327823\times10^{-9}.
+}
+$$
+
+The direct solver's residual is smaller because it solves the sparse system to a precision near floating-point roundoff for this problem, whereas the multigrid iteration stops as soon as the residual is below $10^{-8}$. The close agreement provides strong evidence that the multigrid implementation correctly solves the discretized equations.
+
+### Residual, algebraic error, and discretization error
+
+These three quantities must be distinguished:
+
+- **Residual:** $r_h=f_h-A_hu_h$ measures how well the computed iterate satisfies the discrete linear equations.
+- **Algebraic error:** $u_h^*-u_h$ compares the iterate with the exact solution of the discrete equations. The direct-solver comparison estimates this error.
+- **Discretization error:** $u(x_i,y_j)-u_{h,i,j}^*$ compares the continuous PDE solution with the exact discrete solution at grid points.
+
+The five-point stencil has second-order local truncation error under appropriate smoothness assumptions, but the Phase 1 experiments did not compute a continuous exact solution or conduct a grid-refinement study against one. Thus, they validate the **linear solver**, not the absolute accuracy of the PDE approximation.
+
+# CPU performance analysis and optimization
+
+The validated reference implementation establishes the numerical baseline. The following experiments measure its computational cost and investigate how adaptive threading and reusable workspace reduce that cost while preserving the mathematical algorithm.
+
+## Milestone 2.1: Experimental methodology
+
+### Hardware and software
+
+| Parameter | Configuration |
+|:--|:--|
+| CPU | AMD Ryzen 9 9950X (16 cores, 32 hardware threads) |
+| System memory | 64 GB (desktop configuration) |
+| GPU | NVIDIA GeForce RTX 5090 (reserved for later experiments) |
+| Environment | Ubuntu under Windows Subsystem for Linux |
+| Julia | 1.10.3 |
+| Julia threads | 1 |
+| BLAS threads | 1 |
+| Arithmetic | Float64 |
+| Timing repetitions | 5 |
+
+The CPU, memory, GPU, and environment are the previously reported desktop configuration; the M2.1 benchmark output confirms the Julia version and thread counts but does not independently identify the hardware. The M2.2 CPU diagnostics independently confirm the processor model and logical CPU count visible to WSL. The GPU is not used in Milestone 2.1.
+
+### Benchmark procedure
+
+Three separate Julia scripts implement the experiments without changing the original solver:
+
+- `benchmarks/benchmark_cpu.jl`: complete solve to the specified residual tolerance.
+- `benchmarks/profile_cpu.jl`: statistical sampling of ten complete solves at $N=2047$.
+- `benchmarks/benchmark_components.jl`: independent timing and allocation measurements of individual operations.
+
+For the complete-solve benchmark, arrays are constructed before timing, a warm-up solve is performed, and the initial solution is reset to zero before each repetition. Garbage collection is requested before each timed run. Julia's `@timed` records elapsed wall-clock time and cumulative allocated bytes during the solve. Median runtime is the primary metric; minimum runtime is retained as a supplementary measure.
+
+For the component benchmark, a representative intermediate solution is generated by performing one V-cycle. Each operation is warmed up and measured five times. Mutating operations restore their initial solution outside the timed region. The component timings therefore describe isolated calls, not instrumented portions of a single full solve.
+
+Allocated memory is reported in decimal MB ($10^6$ bytes), not MiB. It is cumulative allocation during an operation, not peak resident memory, and excludes input/workspace construction outside the timed region. Garbage collection occurring inside a timed operation may contribute to elapsed time.
+
+### Sequential CPU benchmark results
+
+#### Convergence and runtime
+
+| $N$ | Unknowns | V-cycles | Relative residual | Median (s) | Minimum (s) | Allocated (MB) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 63 | 3,969 | 7 | 4.0298e-09 | 0.000573 | 0.000524 | 2.666 |
+| 127 | 16,129 | 7 | 4.0916e-09 | 0.001881 | 0.001840 | 10.624 |
+| 255 | 65,025 | 7 | 4.1022e-09 | 0.010507 | 0.010272 | 42.523 |
+| 511 | 261,121 | 7 | 4.1016e-09 | 0.032371 | 0.031842 | 170.277 |
+| 1023 | 1,046,529 | 7 | 4.0997e-09 | 0.238857 | 0.237164 | 681.630 |
+| 2047 | 4,190,209 | 7 | 4.0987e-09 | 0.889182 | 0.881837 | 2727.737 |
+
+**Table M2.1-1.** Sequential CPU benchmark: five repetitions per grid size.
+
+All six grid sizes reach the residual tolerance in seven V-cycles. The near-constant final relative residual provides further empirical evidence of grid-independent convergence for this model problem and solver configuration. It does not establish convergence for arbitrary elliptic problems or imply that the discretization error is of order $10^{-9}$.
+
+#### Expected work complexity
+
+Let $M=N^2$ be the number of interior unknowns on the finest grid. The two-dimensional grid hierarchy contains approximately
+
+$$
+M+\frac{M}{4}+\frac{M}{16}+\cdots \leq \frac{4}{3}M
+$$
+
+unknowns across its levels. If the work on each level is proportional to its number of unknowns, the work per V-cycle is $O(M)=O(N^2)$. Since the number of cycles is constant over the tested range, the total algorithmic work is expected to scale linearly in $M$.
+
+Observed wall-clock time need not follow an exact quadratic relationship in $N$ because memory hierarchy, allocation, garbage collection, and other implementation effects can alter the cost per grid point.
+
+| Grid transition | Unknown-count ratio | Median runtime ratio |
+|:--|---:|---:|
+| 63 to 127 | 4.06 | 3.28 |
+| 127 to 255 | 4.03 | 5.59 |
+| 255 to 511 | 4.02 | 3.08 |
+| 511 to 1023 | 4.01 | 7.38 |
+| 1023 to 2047 | 4.00 | 3.72 |
+
+**Table M2.1-2.** Measured runtime growth compared with the growth in the number of unknowns.
+
+The transition from $N=511$ to $N=1023$ shows the largest departure from the expected work ratio. Memory bandwidth, cache capacity, allocation overhead, and garbage collection are plausible contributors. The current experiments do not isolate these effects or establish an asymptotic wall-clock complexity.
+
+#### Allocation scaling
+
+Cumulative allocated memory approximately quadruples when the grid dimension doubles. At $N=2047$, the complete solve allocates approximately 2.73 GB in total. This is not a measure of peak memory demand. The growth is consistent with the number of unknowns, but the large allocation constant indicates an opportunity to reuse temporary arrays.
+
+### Statistical CPU profiling
+
+Julia's built-in `Profile` module periodically samples the execution stack. The flat report identifies frequently sampled source locations; its counts overlap when functions call one another. The tree report makes it possible to partition samples by distinct call sites at the finest grid level without double-counting recursive calls.
+
+The initial flat run collected 7,512 snapshots. The tree-format run collected 7,787 snapshots. Both runs used ten repeated solves at $N=2047$ after warm-up. The counts are statistical estimates of where execution is spent rather than exact function timings. The profiler's reported 100% utilization does not mean all physical CPU cores are active.
+
+#### Overall solver profile
+
+| Top-level call site | Samples | Share of total (%) |
+|:--|---:|---:|
+| V-cycle | 6,123 | 78.63 |
+| Relative residual after V-cycles | 1,376 | 17.67 |
+| Initial residual and other work | 288 | 3.70 |
+| Total | 7,787 | 100.00 |
+
+**Table M2.1-3.** Sample distribution in the tree-format profiling run. The last category includes 282 samples at the initial residual call site and six remaining samples.
+
+#### Finest-grid V-cycle breakdown
+
+| Source line in `src/cpu/multigrid.jl` | Operation | Samples | Share of V-cycle (%) |
+|---:|:--|---:|---:|
+| 98 | Pre-smoothing | 1,088 | 17.77 |
+| 102 | Residual calculation | 762 | 12.44 |
+| 105 | Restriction | 477 | 7.79 |
+| 109 | Coarse-grid error allocation | 87 | 1.42 |
+| 111 | Recursive coarse-grid V-cycle | 1,160 | 18.94 |
+| 114 | Prolongation and input slice | 966 | 15.78 |
+| 117 | Solution correction | 503 | 8.21 |
+| 121 | Post-smoothing | 1,080 | 17.64 |
+| | Total | 6,123 | 100.00 |
+
+**Table M2.1-4.** Finest-grid call-site sample counts. Percentages are rounded independently.
+
+The combined finest-grid red-black smoothing count is 2,168, representing approximately 35.4% of the V-cycle samples and 27.8% of the total program samples. Smoothing is the largest individually identified finest-grid operation when pre- and post-smoothing are combined. Additional smoothing occurs inside the recursive coarse-grid solve, whose internal operations are not partitioned in Table M2.1-4.
+
+Prolongation and residual calculation are also prominent. The flat profile shows substantial activity in array creation, initialization, and copying. These observations motivated direct component benchmarks.
+
+### Direct component-level benchmarking
+
+#### Largest-grid results
+
+| Operation | Median (ms) | Minimum (ms) | Allocated (MB) |
+|:--|---:|---:|---:|
+| Red-black smoothing (one sweep) | 6.265200 | 6.136130 | 0.000000 |
+| Poisson operator | 4.518910 | 4.340814 | 33.521776 |
+| Residual calculation | 10.904654 | 6.949058 | 67.043552 |
+| Restriction | 10.385129 | 10.234098 | 41.959648 |
+| Prolongation + slice | 17.859423 | 13.152393 | 83.886528 |
+| Solution correction | 4.328727 | 4.259316 | 33.521776 |
+| Relative residual | 19.120476 | 10.389946 | 67.043552 |
+| Complete V-cycle | 87.588642 | 86.965151 | 313.055520 |
+
+**Table M2.1-5.** Isolated component measurements at $N=2047$.
+
+A single red-black sweep requires 6.265 ms and allocates no heap memory during the measured call. Four finest-grid sweeps would therefore take approximately 25.06 ms if their isolated median timing were representative of execution inside the V-cycle. This is an illustrative estimate, not a measured subtotal within a V-cycle.
+
+The individual operation timings cannot be added directly: the residual calculation includes the Poisson operator, the relative residual includes residual calculation, smoothing is repeated, and the V-cycle recursively processes coarse grids. Different cache states and garbage collection behavior also affect isolated and full-solver timings. The large median-to-minimum differences for residual evaluation and prolongation at $N=2047$ warrant caution when interpreting small performance differences.
+
+#### Component scaling across grid sizes
+
+Across the six tested grids, the V-cycle median rises from 0.069278 ms at $N=63$ to 87.588642 ms at $N=2047$. Between $N=1023$ and $N=2047$, runtime increases 5.78-fold while allocation increases about fourfold. The largest-grid component breakdown above identifies the principal costs; the full six-grid runtime and allocation tables are retained in the comprehensive report. The measurements do not isolate the cause of the extra runtime growth.
+
+### Memory allocation analysis
+
+#### Residual evaluation
+
+The original residual implementation performs two operations:
+
+```julia
+Au = apply_operator(u, h)
+r = f - Au
+```
+
+At $N=2047$, a single interior Float64 grid requires
+
+$$
+8N^2 = 8(2047)^2 = 33{,}521{,}672\ \text{bytes}.
+$$
+
+The measured allocation for `apply_operator` is 33.521776 MB, including array overhead. Creating the second matrix doubles the allocation to 67.043552 MB. A fused residual stencil writing into a preallocated residual array could eliminate both new grid-sized allocations per call, subject to numerical verification and a repeat of the benchmark.
+
+#### Grid transfers and solution correction
+
+Restriction creates a coarse-grid residual and a padded fine-grid residual. Prolongation creates padded coarse and fine arrays, performs multiple interpolation passes, and extracts an interior slice. These operations are candidates for in-place implementations and preallocated workspace.
+
+The expression
+
+```julia
+u[2:N+1, 2:N+1] .+= ef
+```
+
+allocates approximately one interior matrix in the observed component benchmark. Using a view on the indexed region is a candidate for removing this copy:
+
+```julia
+@views u[2:N+1, 2:N+1] .+= ef
+```
+
+This view-based change was a candidate during M2.1; M2.3 instead implements and validates a direct interior correction loop.
+
+#### Reconciliation with complete-solve allocations
+
+The allocation cost of the full solve can be reconstructed from seven V-cycles and eight relative residual evaluations (one initial evaluation and one after each V-cycle):
+
+$$
+\begin{aligned}
+B_{\mathrm{solve}}
+&=7B_{\mathrm{cycle}}+8B_{\mathrm{residual}}\\
+&=7(313.055520)+8(67.043552)\\
+&=2727.737056\ \text{MB}.
+\end{aligned}
+$$
+
+The reconstructed allocation rounds to 2727.737 MB, exactly matching the precision of the reported full-solve measurement. This accounts for the measured cumulative allocation at $N=2047$ and supports the proposed focus on workspace reuse.
+
+### Implications for parallelization
+
+#### CPU multithreading
+
+Red-black Gauss–Seidel is a natural starting point because all points of a given color depend only on neighbors of the opposite color. Points of one color can therefore be updated concurrently, provided all red updates finish before the black pass begins and all black updates finish before the next sweep.
+
+The multithreaded experiments preserve the original stencil and red-black ordering. Thread counts of 1, 2, 4, 8, 16, and 32 were tested. The results, including investigation of coarse-grid scheduling overhead and size-dependent parallel execution, are documented in Milestone 2.2 below. Full-solve comparisons to the same relative residual tolerance are reported in M2.3.
+
+#### Amdahl's law
+
+If fraction $p$ of the original execution time is accelerated by a factor $s$, the ideal overall speedup is
+
+$$
+S=\frac{1}{(1-p)+p/s}.
+$$
+
+Using the sample fraction for finest-grid smoothing alone, $p=2168/7787\approx0.2784$, yields an illustrative maximum speedup of approximately 1.39 even if that portion became infinitely fast. This is not an upper bound on accelerating smoothing at *all* levels, and the sampling-based fraction is only an estimate. Meaningful whole-solver acceleration requires attention to other operations and memory traffic as well.
+
+#### GPU implementation
+
+The GPU implementation begins with a diagnostic vector-addition kernel and the Poisson operator (M2.4.1), followed by red and black smoothing passes, the fused residual stencil and grid transfers. The integrated GPU V-cycle retains data on the device to minimize host-device transfers. The later experiments examine the effects of launch overhead, synchronization, grid size and memory layout while retaining double precision.
+
+Float64 is retained throughout the CPU/GPU comparison. Any Float32 experiment should be treated separately and evaluated against a precision-appropriate accuracy criterion. GPU timings include appropriate device synchronization, warm-up, and a clear distinction between device-resident solve time and transfer-inclusive solve time.
+
+### M2.1 conclusions
+
+The sequential reference solves a problem with approximately 4.19 million unknowns in a median of 0.889182 seconds and reaches a relative residual of approximately $4.10\times10^{-9}$ in seven V-cycles. Grid-independent convergence is observed across all six tested grids.
+
+Profiling identifies red-black smoothing as a substantial computational cost. Direct component measurements demonstrate that smoothing allocates no heap memory, whereas residual calculation, grid transfers, and solution correction allocate large temporary arrays. The full-solve allocation can be reconstructed from the individual V-cycle and convergence-check allocations to the precision of the reported benchmark.
+
+At the conclusion of M2.1, CPU multithreading was the next implementation milestone. M2.2 subsequently measured parallel smoothing and V-cycle speedups while preserving the sequential reference. Memory optimization is treated separately in M2.3 to distinguish its effects from parallelization. No GPU speedups were measured in M2.1; the initial component-level GPU measurements are reported in M2.4.1.
+
+## Milestone 2.2: CPU multithreading
+
+### Parallel red-black Gauss–Seidel and numerical verification
+
+As established in the mathematical formulation, each color pass has independent updates, but the red pass must finish before the black pass starts. The dynamic and static variants (`src/cpu/redblack_threaded.jl` and `src/cpu/redblack_static.jl`) parallelize the outer column loop using `Threads.@threads` and `Threads.@threads :static`, respectively. The inner index remains contiguous in Julia's column-major layout. A smoother keyword in the recursive V-cycle selects the implementation without changing residual evaluation, transfers or correction.
+
+Seeded random source arrays and zero initial solutions verify equivalence:
+
+| Test | Dimensions $N$ | Observed result |
+|:--|:--|:--|
+| Dynamic smoother, 10 sweeps | 31–511, five grids | 5/5 exact comparisons |
+| Dynamic V-cycle, 5 cycles | 31–511, five grids | 10/10 array/residual comparisons |
+| Adaptive V-cycle, 5 cycles | 31–2047, seven grids | Zero maximum difference reported |
+
+The dynamic tests used four Julia threads; identical five-cycle residuals ranged from approximately $8.64\times10^{-7}$ to $9.29\times10^{-7}$. Adaptive equivalence was reported across the tested grids, but complete logs for all thread counts and a separate static-only test log were not supplied. These are implementation-equivalence checks rather than independent discretization tests.
+
+### Initial thread-scaling experiment
+
+Julia 1.10.3 ran under WSL on the Ryzen 9 9950X (16 physical cores, 32 logical processors), with one BLAS thread and no explicit core pinning. Six grids ($N=63$ through 2047), six thread counts (1, 2, 4, 8, 16, 32), ten warmed repetitions and seeded random Float64 source arrays were tested. Dynamic and static experiments initially ran in separate batches.
+
+Dynamic smoothing improved at four and eight threads but unexpectedly took roughly 32–34 ms at 32 threads, nearly independent of grid size. Some V-cycle results even suggested implausibly large one-thread speedups (2.610 at $N=255$). At $N=2047$, 32-thread dynamic and static V-cycles took 1393.370 and 116.763 ms, respectively. These exploratory results motivated scheduling diagnostics and the controlled comparison below; they are not the final CPU baseline.
+
+### Scheduling-overhead investigation
+
+An empty-loop experiment measured dynamic and static scheduling over 2047 iterations with `nothing` as the body, after warm-up and with 100 repetitions per thread count.
+
+![Median empty-loop overhead for dynamic and static scheduling (logarithmic vertical axis).](figures/m22_overhead.png){width=85%}
+
+At 32 threads, the dynamic median was 16.417682 ms per loop versus 0.544884 ms for static scheduling (30.13-fold difference). Two launches per red-black sweep give the estimate
+
+$$
+2(16.417682)=32.835364\ \text{ms},
+$$
+
+which closely matches the observed 32–34 ms smoothing times. At 16 threads the dynamic median was 0.010098 ms but its maximum was 3.650651 ms; static scheduling raised the median to 0.265217 ms while reducing the maximum to 0.655327 ms. This supports scheduling overhead as the explanation for the observed anomaly, although its exact runtime or host/WSL origin was not isolated.
+
+### Coarse-grid overhead and adaptive scheduling
+
+A V-cycle on $N=2^k-1$ has $k-1$ smoothing levels. Four sweeps per level and two threaded loops per sweep imply $8(k-1)$ threaded loop launches. At $N=63$, the 40-launch overhead estimate is 10.609 ms (16 threads) or 21.795 ms (32 threads), close to the observed fully static V-cycle medians of 11.189 and 22.220 ms. The additive model is approximate; medians cannot generally be summed to obtain a total median.
+
+The adaptive smoother in `src/cpu/redblack_adaptive.jl` selects sequential smoothing below an empirically chosen grid threshold and static threading at or above it.
+
+| Julia threads | Minimum $N$ for static threading |
+|---:|---:|
+| 1 | Never |
+| 2 | 2047 |
+| 4, 8 | 255 |
+| 16 | 1023 |
+| 32 | 2047 |
+
+For $N=2047$, the fully threaded implementation launches 80 loops; the adaptive policy launches 16 at 16 threads or eight at 32 threads. This reduces scheduling calls rather than promising the same percentage reduction in runtime. The thresholds are practical choices, not globally optimized cutoffs.
+
+### Controlled comparative benchmark
+
+The final experiment (`benchmarks/benchmark_adaptive.jl`) compares all four methods in the same Julia process for each thread count and grid size. Each method is warmed up, the order of execution rotates across 10 repetitions, and the solution is reset to zero before each timed operation. For V-cycle timing, `GC.gc()` is requested outside the timed region before each measurement. Garbage collection that occurs inside a timed call remains part of the runtime. Median and minimum elapsed times are retained. Smoothing and V-cycle timings are recorded separately.
+
+The new measurements reduce the obvious timing anomalies observed in the initial experiments; for example, the one-thread adaptive V-cycle, which uses only the sequential smoother, has speedups near unity at all six grid sizes. Timing variability remains, and the effect of forcing garbage collection outside the measured interval means these are controlled single-operation timings rather than sustained solver throughput.
+
+Define the within-process speedup for method $m$ with $t$ configured Julia threads by
+
+$$
+S_{t,m}^{\mathrm{local}}(N)=\frac{T_{t,\mathrm{seq}}(N)}{T_{t,m}(N)}.
+$$
+
+For comparisons across thread counts, use the common sequential reference measured in the one-thread process of the final experiment:
+
+$$
+S_{t,m}^{\mathrm{common}}(N)=\frac{T_{1,\mathrm{seq}}(N)}{T_{t,m}(N)},
+\qquad E_{t,m}=\frac{S_{t,m}^{\mathrm{common}}}{t}.
+$$
+
+Here $t$ is the configured Julia thread count, not a measurement of the number of simultaneously active physical cores. Efficiency is reported as $100E_{t,m}$ percent. Neither reference is taken from the earlier M2.1 component benchmark because the input and timing procedures differ.
+
+#### Red-black smoothing
+
+| Threads | Sequential (ms) | Dynamic (ms) | Static (ms) | Adaptive (ms) |
+| :-- | ---: | ---: | ---: | ---: |
+| 1 | 8.424 | 11.266 | 11.652 | 8.438 |
+| 2 | 8.605 | 6.525 | 6.709 | 6.687 |
+| 4 | 8.526 | 4.307 | 4.384 | 4.297 |
+| 8 | 8.508 | 3.230 | 3.095 | 3.165 |
+| 16 | 8.545 | 5.045 | 1.907 | 1.911 |
+| 32 | 8.393 | 32.416 | 2.305 | 2.100 |
+
+
+The lowest observed median smoothing time at $N=2047$ was 1.906755 ms with 16 threads and static scheduling, compared with 8.545314 ms for the sequential method in the same process. This yields a within-process speedup of 4.482 and a common-baseline speedup of approximately 4.418. At 16 threads the adaptive method calls the same static smoother at this grid size; its slightly different measured median (1.911018 ms) reflects timing variability rather than a distinct computational algorithm. The 32-thread static and adaptive variants were slower in this experiment than the 16-thread variants. The results do not establish the effects of SMT independently because thread placement and host scheduling were not controlled.
+
+#### Complete V-cycle
+
+| Threads | Sequential (ms) | Dynamic (ms) | Static (ms) | Adaptive (ms) |
+| :-- | ---: | ---: | ---: | ---: |
+| 1 | 101.106 | 115.267 | 116.069 | 100.707 |
+| 2 | 99.076 | 93.063 | 95.555 | 93.179 |
+| 4 | 103.083 | 85.536 | 86.127 | 85.965 |
+| 8 | 104.412 | 83.954 | 84.295 | 80.934 |
+| 16 | 100.998 | 369.372 | 100.012 | 76.655 |
+| 32 | 102.644 | 1383.239 | 121.217 | 80.367 |
+
+![Final median V-cycle times at $N=2047$ (logarithmic vertical axis). The dashed line is the common sequential reference.](figures/m22_vcycle.png){width=85%}
+
+The fastest observed median complete V-cycle is the 16-thread adaptive implementation at 76.655480 ms (minimum 74.566630 ms), compared with 100.997543 ms for the sequential implementation in the same process. The within-process speedup is 1.318, corresponding to a 24.10% runtime reduction. Fully static scheduling on all levels takes 100.012469 ms at 16 threads. The adaptive approach reduces that median by approximately 23.4% while leaving the numerical stencil unchanged.
+
+At 32 threads, the adaptive V-cycle takes 80.366771 ms, versus 1383.239206 ms for fully dynamic scheduling and 121.216815 ms for fully static scheduling. Adaptive scheduling avoids most of the high-thread-count scheduling overhead but does not make 32 threads faster than 16 threads in these measurements.
+
+#### Common-baseline speedup and parallel efficiency
+
+Using the one-thread sequential median of 101.105899 ms, the 16-thread adaptive V-cycle achieves speedup 1.319 and parallel efficiency 8.24%. At 32 threads the corresponding values are 1.258 and 3.93%. Serial operations, coarse-grid sequential execution and scheduling overhead limit efficiency. One-thread variation slightly above parity is timing noise, not parallel acceleration.
+
+#### Dependence on grid size
+
+The table and figure use within-process speedups for adaptive V-cycles, so a value of one indicates parity with the sequential method measured in the same run.
+
+| N | 4 threads | 8 threads | 16 threads | 32 threads |
+| :-- | ---: | ---: | ---: | ---: |
+| 63 | 0.974 | 1.042 | 1.003 | 1.047 |
+| 127 | 1.051 | 1.016 | 0.999 | 1.007 |
+| 255 | 0.973 | 0.852 | 1.040 | 0.985 |
+| 511 | 1.018 | 0.986 | 1.016 | 1.002 |
+| 1023 | 1.100 | 1.104 | 1.074 | 1.007 |
+| 2047 | 1.199 | 1.290 | 1.318 | 1.277 |
+
+![Adaptive V-cycle speedup over the tested grid dimensions. The dashed line indicates break-even.](figures/m22_adaptive_grids.png){width=85%}
+
+Adaptive scheduling largely avoids the large slowdowns at small grid sizes. It is not uniformly faster than sequential: at $N=255$ with eight threads the median speedup is approximately 0.852. The thresholds should therefore be regarded as practical initial choices rather than optimal cutoffs. Larger grids show the clearest benefits, with the best measured adaptive V-cycle time at $N=2047$ achieved using 16 threads.
+
+### Amdahl's law and remaining limitations
+
+The difference between the best smoothing speedup (4.482 within process) and the best complete V-cycle speedup (1.318 within process) is consistent with Amdahl's law: accelerating one operation cannot accelerate the unchanged residual, restriction, prolongation, solution correction and allocation costs. The M2.1 profile identifies substantial time in these operations. Its sampling fractions are not exact timing fractions for the M2.2 experiment, so they cannot be used to establish a precise predicted speedup here.
+
+Important limitations of the current experiment are:
+
+- The underlying cause of the high-thread-count scheduling delay has not been established; the empty-loop benchmark demonstrates the delay and the impact of the scheduling option, not its root cause.
+- Adaptive thresholds were selected from preliminary measurements on this machine and may not generalize to other processors, schedulers, workloads or Julia versions.
+- Only smoothing is parallelized. The memory allocation and other serial operations identified in M2.1 remain unchanged.
+- The comparative results describe isolated sweeps and V-cycles on seeded random source arrays; they are not measured full-solve times for the constant-source problem or sustained throughput.
+- No raw timing replicates, statistical confidence intervals, CPU affinity experiments or hardware performance counters were supplied. The difference between close configurations should not be interpreted as statistically significant.
+
+### M2.2 conclusions
+
+The numerical tests show exact agreement for the tested dynamic and adaptive cases. The scheduling diagnostics explain why indiscriminate parallelization is ineffective on coarse grids, and static scheduling with grid-dependent activation avoids the extreme delays observed in fully dynamic V-cycles. The best final measured smoothing and V-cycle medians at $N=2047$ were 1.906755 ms (16-thread static) and 76.655480 ms (16-thread adaptive), respectively. These provide a pre-workspace-optimization CPU reference, not a final optimized CPU or GPU baseline. M2.3 below targets in-place operations and preallocated workspaces, with numerical and performance verification against the preserved implementations.
+
+## Milestone 2.3: In-place operations and preallocated workspace
+
+### Computational changes
+
+Profiling motivates eliminating temporary storage without changing the mathematical algorithm. In particular, the fused residual computes
+
+$$
+r_{i,j}=f_{i,j}-h^{-2}(4u_{i,j}-u_{i-1,j}-u_{i+1,j}-u_{i,j-1}-u_{i,j+1}).
+$$
+
+The implementation precomputes $h^{-2}$, traverses arrays in column-major order and removes bounds checks inside dimension-validated loops.
+
+| Operation | Reference implementation | M2.3 implementation |
+|:--|:--|:--|
+| Operator | Allocate output | `apply_operator!` |
+| Residual | Allocate operator and residual | `compute_residual!` (fused) |
+| Restriction | Padded residual and coarse output | `restrict_full_weighting!` |
+| Coarse error | Allocate and zero each cycle | Reuse and zero `ec` |
+| Prolongation | Pad, interpolate, slice | `prolong_bilinear!` |
+| Fine correction | Indexed broadcast | Direct interior loop |
+| Convergence check | Allocate residual arrays | Reuse finest residual |
+
+Restriction accesses the interior nine-point neighborhood directly. Prolongation reads the boundary-inclusive coarse correction and preserves the original two-stage averaging order. The reference implementation and adaptive smoother remain available.
+
+### Workspace architecture
+
+For every non-coarsest level with dimension $n$ and $n_c=(n-1)/2$, `MGLevelWorkspace` owns four Float64 matrices:
+
+| Array | Dimensions | Purpose |
+|:--|:--|:--|
+| `r` | $n\times n$ | Residual |
+| `rc` | $n_c\times n_c$ | Restricted residual |
+| `ec` | $(n_c+2)\times(n_c+2)$ | Coarse error with boundary points |
+| `ef` | $n\times n$ | Prolongated correction |
+
+`MGWorkspace(N)` allocates a vector of these levels once, requiring $N=2^k-1$. The finest-grid solution and source remain external. The hierarchy has ten workspace levels at $N=2047$; the final $1\times1$ interior problem is solved directly. The residual and transfer arrays are allocated with `undef` because their entries are fully overwritten. The coarse error array is reset to zero before every recursive call, preserving homogeneous error boundary conditions and a zero initial correction.
+
+Ignoring boundary and array metadata overhead, the storage per level is approximately $8(2n^2+2n_c^2)$ bytes, giving $O(N^2)$ workspace storage over the geometric hierarchy. This changes neither the asymptotic work per V-cycle nor the mathematical discretization. Reuse removes repeated numerical array allocation; it does not imply that the solver consumes no memory.
+
+`vcycle_workspace!` performs the same pre-smoothing, residual, restriction, recursive error solve, prolongation, correction and post-smoothing sequence as the reference. It accepts either the sequential or adaptive smoother. The CPU workspace uses concrete CPU matrices; the corresponding GPU-resident workspace is developed in M2.4.5.
+
+### Numerical validation
+
+The in-place operator/residual, restriction, prolongation, workspace construction and sequential workspace V-cycle suites pass 20, 12, 18, 195 and 49 assertions, respectively (294 total). The adaptive suite adds 84 reported passing assertions; its full logs and thread count were not supplied.
+
+Tests check approximate reference agreement, exact agreement where operation ordering is preserved, full overwrite of prolongation destinations initialized to NaN, and zero recurring heap allocations after warm-up for sequential operations and V-cycles. The adaptive suite compares five successive cycles against reference and workspace results. All complete-solve benchmarks meet the same tolerance; this is not an independent discretization-error test.
+
+### Controlled benchmark methodology
+
+The experiment compares four configurations in each Julia process:
+
+| Method | Storage | Smoother |
+|:--|:--|:--|
+| Baseline | Dynamic | Sequential |
+| Adaptive | Dynamic | M2.2 adaptive |
+| Workspace | Preallocated | Sequential |
+| Combined | Preallocated | M2.2 adaptive |
+
+Julia 1.10.3, Float64, one BLAS thread, six grid dimensions ($N=63,127,255,511,1023,2047$) and six Julia thread counts (1, 2, 4, 8, 16, 32) are used. Each method is warmed up, initial conditions are reset and garbage collection is requested outside the timed region. Execution order rotates across methods. The V-cycle experiment uses a seeded random source and ten repetitions; the full-solve experiment uses $f(x,y)=1$, five repetitions, tolerance $10^{-8}$ and a maximum of 50 cycles. Julia `@timed` provides elapsed time and cumulative allocated bytes. The complete solver includes initial and post-cycle convergence checks. Workspace construction is excluded from both timed algorithms and is measured separately for complete solves.
+
+Speedups in the comparison tables use the sequential dynamic reference in the same Julia process, as in M2.2. A common one-thread reference from the corresponding M2.3 experiment is also reported for the largest-grid optimized configuration. The M2.1 isolated component timing is not used as the denominator for these comparisons.
+
+### V-cycle performance
+
+#### Sequential memory optimization
+
+| $N$ | Baseline (ms) | Workspace (ms) | Speedup | Baseline allocated (MB) |
+| :-- | ---: | ---: | ---: | ---: |
+| 63 | 0.076852 | 0.033128 | 2.320 | 0.308032 |
+| 127 | 0.227522 | 0.116695 | 1.950 | 1.222560 |
+| 255 | 1.399922 | 0.516066 | 2.713 | 4.885504 |
+| 511 | 4.269461 | 1.815100 | 2.352 | 19.550304 |
+| 1023 | 22.917806 | 8.629797 | 2.656 | 78.238912 |
+| 2047 | 102.016261 | 50.867210 | 2.006 | 313.055520 |
+
+All sequential workspace calls have zero measured recurring heap allocation. The one-thread speedups range from 1.950 to 2.713. The improvement cannot be attributed to preallocation alone: stencil fusion, bounds-check removal, reciprocal multiplication, and reduced copying also change computational and memory-access costs.
+
+![Sequential V-cycle allocation, including all recursively visited levels, but excluding workspace construction.](figures/m23_allocations.png){width=85%}
+
+#### Combined memory optimization and threading
+
+The following median times (ms) are for $N=2047$.
+
+| Threads | Baseline | Adaptive | Workspace | Combined | Combined speedup |
+| :-- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 102.016261 | 101.143785 | 50.867210 | 50.591778 | 2.016 |
+| 2 | 100.364844 | 95.252676 | 50.832525 | 46.366748 | 2.165 |
+| 4 | 100.304990 | 82.891964 | 49.268897 | 33.178936 | 3.023 |
+| 8 | 96.561215 | 79.205807 | 47.384996 | 28.709215 | 3.363 |
+| 16 | 99.893396 | 77.117582 | 50.418438 | 27.846160 | 3.587 |
+| 32 | 97.174806 | 80.362591 | 46.611772 | 29.703868 | 3.271 |
+
+
+The fastest largest-grid median is 27.846160 ms with 16 threads, compared with 99.893396 ms for the reference in the same run (speedup 3.587, runtime reduction 72.12%). At this configuration, measured cumulative allocation falls from 313.055520 MB to 0.142080 MB (99.955% reduction). The remaining allocations are consistent with the overhead of threaded scheduling; the current experiment does not directly profile their origin.
+
+![Combined V-cycle speedup relative to the baseline measured within the same process.](figures/m23_grid_speedup.png){width=85%}
+
+The existing adaptive thresholds remain unchanged. Eight-thread smoothing is counterproductive at some smaller grids; for example, at $N=255$ and $N=511$, the combined method is slower than the sequential workspace method in the same process. These observations motivate retuning the thresholds for the optimized V-cycle, rather than assuming the M2.2 choices are universally optimal.
+
+### Complete solver performance
+
+#### Convergence and sequential runtime
+
+| $N$ | V-cycles | Relative residual | Baseline (s) | Workspace (s) | Speedup |
+| :-- | ---: | ---: | ---: | ---: | ---: |
+| 63 | 7 | 4.0298e-09 | 0.000515 | 0.000190 | 2.715 |
+| 127 | 7 | 4.0916e-09 | 0.002806 | 0.000704 | 3.983 |
+| 255 | 7 | 4.1022e-09 | 0.011972 | 0.003079 | 3.888 |
+| 511 | 7 | 4.1016e-09 | 0.031908 | 0.012401 | 2.573 |
+| 1023 | 7 | 4.0997e-09 | 0.136246 | 0.061220 | 2.226 |
+| 2047 | 7 | 4.0987e-09 | 0.729971 | 0.406329 | 1.797 |
+
+All 144 aggregate complete-solve configurations (six grids, six thread counts, four methods; five repetitions each) reach the tolerance in seven V-cycles. The reported residuals agree to the displayed precision, near $4.1\times10^{-9}$. Grid-independent iteration counts are observed for this problem over the tested range, not established for arbitrary problems.
+
+#### Combined solve runtime
+
+The following median times (s) are for $N=2047$.
+
+| Threads | Baseline | Adaptive | Workspace | Combined | Combined speedup |
+| :-- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.729971 | 0.733992 | 0.406329 | 0.407686 | 1.791 |
+| 2 | 0.720402 | 0.730344 | 0.416163 | 0.370375 | 1.945 |
+| 4 | 0.683484 | 0.632640 | 0.408526 | 0.291355 | 2.346 |
+| 8 | 0.755692 | 0.614703 | 0.405572 | 0.252588 | 2.992 |
+| 16 | 0.750491 | 0.574418 | 0.419667 | 0.237419 | 3.161 |
+| 32 | 0.763826 | 0.587021 | 0.408657 | 0.250256 | 3.052 |
+
+![Largest-grid median complete-solve runtime, including convergence checks but excluding workspace initialization.](figures/m23_solver.png){width=85%}
+
+The fastest largest-grid solve is 0.237419 s using 16 threads, yielding a within-process speedup of 3.161 and a 68.36% runtime reduction. The 32-thread result is slower than the 16-thread result. This is consistent with the V-cycle experiment but does not establish the independent effect of simultaneous multithreading or core placement.
+
+At $N=127$ with 32 configured threads, the unusually high baseline median produces an apparent combined speedup above five. The adaptive policy does not activate threading at this dimension. This comparison is not evidence of a fivefold parallel speedup; timing variation and the baseline choice must be considered.
+
+#### One-time workspace cost and cumulative allocation
+
+| $N$ | Setup (ms) | Setup allocation (MB) |
+| :-- | ---: | ---: |
+| 63 | 0.017 | 0.108 |
+| 127 | 0.019 | 0.432 |
+| 255 | 0.041 | 1.735 |
+| 511 | 0.100 | 6.962 |
+| 1023 | 0.255 | 27.903 |
+| 2047 | 2.278 | 111.724 |
+
+The initialization table uses the one-thread process. At $N=2047$ with 16 threads, the workspace construction median is 1.996 ms and its cumulative allocation is 111.723568 MB. The reference solve allocates 2727.737056 MB cumulatively, while the combined solve allocates 0.994560 MB excluding construction (99.964% less). Adding the separately measured setup allocation to the combined solve allocation gives approximately 112.718128 MB (95.87% less than the reference solve). This is a comparison of cumulative allocations, not peak resident memory. The setup time is measured separately and is not included in reported solver times; allocation with `undef` need not touch every memory page at construction.
+
+### M2.3 conclusions and optimized CPU baseline
+
+Memory management is the largest individual CPU optimization in the tested largest-grid configuration. The combined 16-thread implementation at $N=2047$ achieves a 27.846160 ms V-cycle and a 0.237419 s complete solve, with local speedups of 3.587 and 3.161 (common one-thread speedups 3.664 and 3.075). Recurring allocations are 0.142080 MB per cycle and 0.994560 MB per solve; the one-time workspace allocation is approximately 111.724 MB. All seven-cycle solves retain the residual near $4.1\times10^{-9}$.
+
+The single-cycle and full-solve protocols use different source arrays, so their timings should not be combined. The results do not isolate every optimization's effect, and raw replicates, confidence intervals, hardware counters and explicit affinity experiments are unavailable. Further threshold retuning remains possible. The CPU methods are remeasured alongside CUDA in the final comparison.
+
+# CUDA implementation and component benchmarking
+
+The GPU experiments progress from standalone stencil operations to the full set of kernels required by the multigrid hierarchy. Numerical equivalence is checked before measuring performance.
+
+## Milestone 2.4.1: CUDA environment and Poisson operator
+
+### Environment verification and compiler compatibility
+
+The CUDA experiments use the same Ryzen 9 9950X / 64 GB WSL desktop, with an NVIDIA GeForce RTX 5090 (compute capability 12.0, 31.843 GiB device memory). CUDA.jl/CUDACore 6.5.1 and GPUCompiler 2.25.0 are installed in the repository environment. The reported WSL host driver is 610.88.
+
+Julia 1.10.3 encountered precompilation and invalid LLVM IR errors even for elementary CUDA array operations. Julia 1.10.14 restored package loading and execution; the CPU regression suite was reported passing at 16 threads. This establishes a working environment, not the precise compiler defect. M2.1–M2.3 retain their original Julia 1.10.3 timings.
+
+A diagnostic vector-addition kernel launches four blocks of 256 threads for 1,000 elements; the bounds guard excludes the excess 24 threads. Exact CPU/GPU agreement confirms custom kernel execution independently of the multigrid implementation.
+
+### CUDA finite-difference operator
+
+The first numerical GPU component is the matrix-free negative Laplacian. The input solution includes boundary points and has dimensions $(N+2)\times(N+2)$, while the preallocated output has dimensions $N\times N$. The GPU kernel implements the same arithmetic ordering as the M2.3 in-place CPU operator. Each thread reads the central value and its four neighbors, then writes one distinct output element. Because the input is read-only during this operation, no inter-thread data dependency or block-level barrier is required.
+
+```julia
+function apply_operator_kernel!(Au, u, invh2, N)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    j = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+
+    if i <= N && j <= N
+        ii = i + 1
+        jj = j + 1
+        @inbounds Au[i,j] = (
+            4*u[ii,jj] - u[ii-1,jj] - u[ii+1,jj]
+            - u[ii,jj-1] - u[ii,jj+1]
+        ) * invh2
+    end
+    return nothing
+end
+```
+
+The wrapper `apply_operator_gpu!` in `src/gpu/operator_gpu.jl` checks array dimensions, computes `invh2 = 1 / h^2` on the host and launches the kernel asynchronously. The grid dimensions are `cld(N, 32)` and `cld(N, 8)`. Adjacent threads along the first dimension access adjacent Julia column-major elements, favoring coalesced global-memory accesses. The block dimensions are an initial implementation choice, not an experimentally optimized configuration. Synchronization is performed by the caller when needed.
+
+### Numerical validation
+
+The operator test uses seeded random Float64 interior values with zero boundary values and compares the GPU result against `apply_operator!` on the CPU. CUDA scalar indexing is disabled. All seven tests ($N=3,15,63,127,255,511,1023$) pass with zero maximum absolute error and zero reported relative maximum error. The subsequent benchmark validates eight larger-range configurations, again with zero error. The reported relative error is $\|A_hu_{\mathrm{GPU}}-A_hu_{\mathrm{CPU}}\|_\infty/\max(\|A_hu_{\mathrm{CPU}}\|_\infty,\epsilon)$, where the infinity norm here denotes the maximum absolute **entry** and $\epsilon$ is the Float64 machine epsilon. This is numerical agreement for the tested arrays, not a proof of agreement for every floating-point input or an independent discretization-error test.
+
+### Benchmark methodology
+
+`benchmarks/benchmark_operator_gpu.jl` compares three modes for eight grid dimensions from 63 to 8191. CPU and GPU buffers are allocated before timing. Each mode is warmed up before ten elapsed wall-clock measurements using `time_ns()`; the median is reported. The inputs are seeded random Float64 interior values with homogeneous boundary values. The modes are:
+
+- **CPU in-place:** `apply_operator!`, using one Julia thread and a preallocated output.
+- **GPU resident:** `apply_operator_gpu!` with device-resident input and output, followed by `CUDA.synchronize()`.
+- **GPU including transfers:** copy the padded input to the preallocated GPU array, launch the kernel, copy the result into the preallocated CPU output and synchronize.
+
+The GPU-resident time includes launch and host synchronization overhead, not just device execution time. The transfer-inclusive time excludes memory allocation, runtime initialization and initial buffer construction; it is an end-to-end *operator call*, not an end-to-end solver measurement. No CPU parallel operator is used in this experiment. The modes are timed in a fixed order, with no raw replicate distribution or hardware counter measurements retained.
+
+### Execution time and speedup
+
+| $N$ | Unknowns | CPU (ms) | GPU resident (ms) | GPU + transfers (ms) | Resident speedup | Transfer speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 63 | 3,969 | 0.000796 | 0.028655 | 0.081601 | 0.028 | 0.010 |
+| 127 | 16,129 | 0.002801 | 0.028970 | 0.124557 | 0.097 | 0.022 |
+| 255 | 65,025 | 0.011712 | 0.021666 | 0.256173 | 0.541 | 0.046 |
+| 511 | 261,121 | 0.049128 | 0.019300 | 0.417131 | 2.546 | 0.118 |
+| 1023 | 1,046,529 | 0.376346 | 0.031213 | 1.210867 | 12.058 | 0.311 |
+| 2047 | 4,190,209 | 2.438934 | 0.045271 | 4.155349 | 53.874 | 0.587 |
+| 4095 | 16,769,025 | 10.280479 | 0.251501 | 16.201008 | 40.877 | 0.635 |
+| 8191 | 67,092,481 | 43.321732 | 0.792578 | 69.196190 | 54.659 | 0.626 |
+
+![Median operator execution time for all three modes. Both axes are logarithmic.](figures/m241_execution_time.png){width=85%}
+
+The smallest grids favor the CPU: the GPU-resident times remain approximately 0.019–0.029 ms for $N\leq511$, consistent with a substantial fixed launch and synchronization cost. The first measured GPU advantage is at $N=511$, where the resident GPU is 2.55 times faster. The measured transition is bracketed by $N=255$ and $N=511$; no intermediate dimensions were tested.
+
+For each mode, speedup is the ratio of the median CPU time to the median GPU time:
+
+$$
+S_{\mathrm{resident}}=\frac{T_{\mathrm{CPU}}}{T_{\mathrm{resident}}},\qquad
+S_{\mathrm{transfer}}=\frac{T_{\mathrm{CPU}}}{T_{\mathrm{transfer}}}.
+$$
+
+
+At $N=2047$, the GPU-resident speedup is 53.87. The largest measured resident speedup, 54.66, occurs at $N=8191$ (67.09 million interior points), with 0.793 ms GPU time compared with 43.322 ms CPU time. The speedup is not monotone: it falls to 40.88 at $N=4095$ before increasing again. Cache behavior, memory throughput and timing variability are possible contributors; this experiment does not isolate them.
+
+The transfer-inclusive mode is slower than the CPU at every measured dimension. At $N=8191$ its 69.196 ms median is substantially greater than both the resident GPU time and the CPU time. These results motivate retaining the entire multigrid workspace on the device rather than copying arrays between the host and GPU after each operation.
+
+### Effective logical memory bandwidth
+
+The stencil counts five Float64 reads and one write per output, giving the normalized metric
+
+$$
+B_{\mathrm{eff}}=\frac{48N^2}{10^9T}\quad\text{GB/s},
+$$
+
+where $T$ is the median runtime in seconds. At $N=2047$, the CPU and resident GPU values are 82.47 and 4,442.80 GB/s, respectively (the latter is the measured GPU maximum). Repeated logical neighbor reads may be served by cache; these figures are not physical DRAM bandwidth, PCIe throughput or hardware-counter measurements.
+
+### M2.4.1 conclusions and next steps
+
+The first production CUDA kernel preserves the numerical behavior of the in-place CPU operator in every reported test, while achieving substantial device-resident component speedups on larger grids. The highest measured speedup of 54.66 applies only to this operator and the single-threaded CPU comparator; it is not a V-cycle or complete-solver speedup and is not a comparison against the 16-thread optimized M2.3 solver. In particular, the optimized CPU residual already fuses the operator with subtraction, so the standalone operator timing cannot be substituted directly into the full-solver profile.
+
+M2.4.2 implements and validates red-black Gauss–Seidel using ordered color passes, as documented below. M2.4.3 implements and validates the fused residual and grid transfers, as documented below; M2.4.4 compares components and investigates launch configuration. The small-grid overhead motivates studying the treatment of coarse levels, but it does not by itself justify moving coarse grids back to the CPU, since transfers introduce their own costs. Full GPU-resident V-cycles and convergence validation are treated in M2.4.5 and M2.4.6.
+
+## Milestone 2.4.2: CUDA red-black Gauss–Seidel smoothing
+
+### Objective and numerical formulation
+
+M2.4.2 implements the second major GPU component: in-place red-black Gauss–Seidel relaxation. Smoothing was the largest individually identified finest-grid operation in the M2.1 statistical profile when pre- and post-smoothing were combined. The CUDA implementation is intended to preserve the existing CPU iteration, including its red-before-black ordering and boundary treatment.
+
+For the discrete negative Laplacian, the point update is
+
+$$
+u_{i,j}\leftarrow\frac{u_{i-1,j}+u_{i+1,j}+u_{i,j-1}+u_{i,j+1}+h^2f_{i,j}}{4}.
+$$
+
+Red points have even $i+j$ and black points have odd $i+j$. Each point depends only on neighbors of the opposite color. Consequently, all points of one color may be updated concurrently; the black pass must observe the completed red pass. The solution array contains the boundary points and has dimensions $(N+2)\times(N+2)$, while the forcing array has dimensions $N\times N$. One complete sweep updates exactly $N^2$ interior points.
+
+### CUDA implementation
+
+The custom kernel and wrapper are implemented in `src/gpu/redblack_gpu.jl`. The kernel uses the same two-dimensional thread indexing and initial $(32,8)$ block dimensions as M2.4.1. Each thread checks the interior bounds and color parity before updating its assigned point. The index shift from $(i,j)$ to $(i+1,j+1)$ accounts for the padded solution array and preserves parity.
+
+```julia
+function redblack_kernel!(u, f, h2, N, color)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    j = (blockIdx().y - 1) * blockDim().y + threadIdx().y
+
+    if i <= N && j <= N
+        if (i + j) % 2 == color
+            ii = i + 1
+            jj = j + 1
+            @inbounds u[ii,jj] = (
+                u[ii-1,jj] + u[ii+1,jj] +
+                u[ii,jj-1] + u[ii,jj+1] +
+                h2 * f[i,j]
+            ) / 4
+        end
+    end
+    return nothing
+end
+```
+
+The wrapper `redblack_step_gpu!` checks array dimensions, computes `h2 = h^2`, and launches the same kernel twice, first with color 0 and then with color 1. Both launches are ordered on the same CUDA stream, so no explicit host synchronization between colors is required. Synchronization by the caller is necessary when timing a completed sweep or consuming its results on the host. No additional grid-sized workspace is required, and both `u` and `f` remain on the device during smoothing.
+
+Approximately half of the interior-mapped threads perform updates in each pass. Adjacent lanes access adjacent first-dimension indices before parity selection, but active lanes have stride-two spacing within each color. This is a straightforward baseline rather than an optimized compact color mapping; launch configuration and alternative thread mapping remain candidates for M2.4.4.
+
+### Software environment and regression recovery
+
+The Julia 1.10.3 precompilation and invalid-IR problems recurred during smoother development, including failure of the previously validated operator. Returning to Julia 1.10.14 restored ordinary loading and all seven operator regression tests, without a reported change to the project dependency files. The smoother benchmarks use the environment established in M2.4.1, with 16 Julia threads, Float64, CUDA block (32, 8), and ten repetitions.
+
+### Numerical validation
+
+The CPU serial smoother is the reference. Tests disable scalar indexing of CUDA arrays and use seeded random initial values and forcing arrays. The complete-sweep suite compares CPU and GPU solutions after each of ten successive sweeps at seven grid dimensions ($N=3,15,63,127,255,511,1023$), checking numerical equivalence and all four zero-valued boundary edges on every sweep. The comparison uses Julia's array `isapprox` with `rtol=1e-12` and `atol=1e-12`.
+
+The independent color-pass suite uses $N=3,16,63,127,255$, including an even dimension and random nonzero boundary values. It verifies each selected color against a CPU reference, exact preservation of the opposite color, exact preservation of all four boundary edges, and agreement of the two-pass result with the existing CPU smoother. These are numerical and indexing checks, not an independent proof of the convergence or discretization accuracy of a full GPU solver.
+
+| Test script | Scope | Result |
+|:--|:--|:--|
+| `tests/test_operator_gpu.jl` | Existing Poisson operator regression | 7/7 |
+| `tests/test_redblack_gpu.jl` | Ten sweeps, seven grids, zero boundaries | 350/350 |
+| `tests/test_redblack_colors_gpu.jl` | Individual colors, nonzero boundaries, even grid | 65/65 |
+| Existing CPU regression and validation scripts | Nine scripts at 16 Julia threads | All reported passing |
+
+The two new Gauss–Seidel suites therefore pass 415 assertions in total. The subsequent benchmark checks final array agreement for the static and adaptive CPU implementations and GPU implementation against the serial CPU solution at all seven benchmark dimensions.
+
+### Benchmark methodology
+
+`benchmarks/benchmark_redblack_gpu.jl` compares four implementations: the serial CPU smoother, the static threaded CPU smoother, the size-dependent adaptive CPU smoother, and the device-resident CUDA smoother. All modes begin with the same seeded Float64 initial values and forcing array, use independent solution arrays and execute one warm-up sweep followed by ten timed sweeps. Unlike a benchmark that resets the solution between measurements, this experiment advances the same solution through successive sweeps. The final arrays represent eleven sweeps and are compared outside the timed region.
+
+Elapsed wall-clock times are recorded using `time_ns()`. The GPU call includes both kernel launches and `CUDA.synchronize()`, and the CPU calls include their scheduling overhead. Array creation, host-device transfers and initial JIT compilation are excluded from the timed region. The runs occur in a fixed order; the CSV records median and minimum times, not individual timing replicates. The adaptive CPU implementation uses the serial path for $N<1023$ and the static threaded path for $N\geq1023$ at 16 Julia threads.
+
+### Execution time and GPU speedup
+
+| $N$ | Unknowns | Serial (ms) | Static (ms) | Adaptive (ms) | GPU (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 63 | 3,969 | 0.002863 | 0.581109 | 0.002879 | 0.028433 |
+| 127 | 16,129 | 0.011266 | 0.536979 | 0.011249 | 0.025433 |
+| 255 | 65,025 | 0.046025 | 0.543990 | 0.046880 | 0.025951 |
+| 511 | 261,121 | 0.183743 | 0.568774 | 0.186210 | 0.035397 |
+| 1023 | 1,046,529 | 0.723070 | 0.701047 | 0.675952 | 0.042610 |
+| 2047 | 4,190,209 | 8.270793 | 1.265563 | 1.664435 | 0.124800 |
+| 4095 | 16,769,025 | 31.356395 | 13.489841 | 14.278506 | 0.605439 |
+
+
+The first measured GPU advantage over both serial and adaptive CPU implementations occurs at $N=255$ (65,025 interior points). The observed transition is bracketed by $N=127$ and $N=255$; no intermediate dimensions were measured. The small-grid GPU time is consistent with launch and host synchronization overhead being substantial relative to the stencil work. The static threaded CPU path likewise has substantial small-grid scheduling overhead; the adaptive implementation avoids that overhead by selecting the serial path. These mechanisms are plausible interpretations, not separately instrumented timings.
+
+GPU speedup relative to a particular CPU implementation is defined as $S=T_{\mathrm{CPU}}/T_{\mathrm{GPU}}$, where both times are medians from the same experiment.
+
+| $N$ | GPU / serial | GPU / static | GPU / adaptive | GPU (MUPS) |
+|---:|---:|---:|---:|---:|
+| 63 | 0.10 | 20.44 | 0.10 | 139.59 |
+| 127 | 0.44 | 21.11 | 0.44 | 634.19 |
+| 255 | 1.77 | 20.96 | 1.81 | 2,505.73 |
+| 511 | 5.19 | 16.07 | 5.26 | 7,376.92 |
+| 1023 | 16.97 | 16.45 | 15.86 | 24,560.35 |
+| 2047 | 66.27 | 10.14 | 13.34 | 33,575.53 |
+| 4095 | 51.79 | 22.28 | 23.58 | 27,697.30 |
+
+![GPU speedup relative to each CPU implementation; the horizontal line indicates equal runtime.](figures/m242_speedup.png){width=85%}
+
+The maximum measured GPU speedup relative to the serial CPU is 66.27 at $N=2047$. Relative to the adaptive CPU, the maximum is 23.58 at $N=4095$. At the largest measured grid ($N=4095$, 16,769,025 unknowns), the GPU completes a sweep in 0.605439 ms, versus 31.356395 ms for serial CPU, 13.489841 ms for static CPU and 14.278506 ms for adaptive CPU. The speedup is not monotonic; cache behavior, scheduling and memory throughput may contribute, but no hardware counters or raw timing replicates were collected to isolate the causes.
+
+### Update throughput and numerical agreement
+
+The normalized update rate is $P=N^2/(1000T_{\mathrm{ms}})$ million interior updates per second, counting each point once across both color passes. The GPU peak is 33,575.53 MUPS at $N=2047$; this is not a measured memory bandwidth or floating-point rate.
+
+All seven benchmark dimensions pass array comparisons against the serial CPU after eleven sweeps with `rtol=1e-12` and `atol=1e-12`. Maximum absolute and normalized entrywise differences are zero in the archived CSV. These are implementation comparisons, not residual or discretization errors. Minimum timings and full throughput measurements remain available in the CSV and comprehensive report.
+
+### M2.4.2 conclusions and implications for multigrid
+
+The CUDA smoother reproduces the CPU iteration within the specified tolerances and provides substantial device-resident speedups on the larger measured grids. The comparison includes the optimized adaptive CPU baseline, not solely a serial implementation. Small grids remain unfavorable for the GPU relative to serial and adaptive CPU execution. In a multigrid hierarchy, this motivates studying coarse-level launch overhead, but it does not establish a CPU/GPU switching threshold: transferring coarse arrays incurs additional costs, and this experiment measures device-resident smoothing only.
+
+The experiment is a component benchmark using a single 16-thread CPU configuration and the initial $(32,8)$ CUDA block. It does not establish an optimal thread count or block shape, a transfer-inclusive smoothing speedup, or a complete V-cycle or solver speedup. M2.4.3 implements and validates the fused residual and grid transfers, followed by component comparison and launch tuning in M2.4.4. Complete GPU-resident V-cycles and convergence validation are treated in M2.4.5 and M2.4.6.
+
+## Milestone 2.4.3: CUDA residual and grid-transfer kernels
+
+### Objectives and implementation conventions
+
+This milestone completes the standalone CUDA implementations of the residual, full-weighting restriction and bilinear prolongation operations. The optimized in-place CPU routines from M2.3 serve as numerical references. The test-first workflow establishes a regression baseline, defines CPU/GPU equivalence tests, implements each kernel and reruns the full regression suite.
+
+The implementations retain Float64 arithmetic, Julia 1.10.14 and the previously validated CUDA environment. Each wrapper uses a two-dimensional $(32,8)$ thread block, ceiling division of destination dimensions to determine the launch grid, and a destination-index bounds check. Solution and coarse correction arrays include boundary points; forcing, residual and fine correction arrays contain only interior points. Outputs are preallocated by the caller. No intermediate device arrays or explicit host-device transfers are required by these kernels.
+
+### Fused residual evaluation
+
+The fine-grid residual is
+
+$$
+r_h=f_h-A_hu_h.
+$$
+
+For the five-point negative-Laplacian stencil,
+
+$$
+r_{i,j}=f_{i,j}-
+\frac{4u_{i,j}-u_{i-1,j}-u_{i+1,j}-u_{i,j-1}-u_{i,j+1}}{h^2}.
+$$
+
+The implementation in `src/gpu/residual_gpu.jl` provides `compute_residual_gpu!(r, u, f, h)`. Each thread computes one residual element; interior indices $(i,j)$ map to padded solution indices $(i+1,j+1)$. The host wrapper supplies $1/h^2$ to the kernel.
+
+Fusing the operator evaluation and subtraction eliminates intermediate $A_hu_h$ storage and its associated write/read traffic. One kernel launch replaces the two launches required by a separate operator and subtraction implementation. The actual performance benefit remains to be measured in M2.4.4.
+
+### Full-weighting restriction
+
+For a fine grid with $N$ interior points per coordinate, the coarse dimension is $N_c=(N-1)/2$. The local full-weighting stencil is
+
+$$
+\frac{1}{16}\begin{bmatrix}
+1&2&1\\
+2&4&2\\
+1&2&1
+\end{bmatrix}.
+$$
+
+The implementation in `src/gpu/restriction_gpu.jl` provides `restrict_full_weighting_gpu!(rc, r)`. Each thread reads nine fine-grid residual values centered at $(2I,2J)$ and writes a single coarse residual element $(I,J)$. The launch dimensions are based on $N_c$, rather than $N$. The complete stencil lies within the fine interior array, including at its outermost coarse points, so no padding or inter-thread synchronization is required.
+
+### Bilinear prolongation
+
+The coarse-grid error correction is interpolated to the fine-grid interior,
+
+$$
+e_h=P_{2h}^{h}e_{2h},\qquad N_f=2N_c+1.
+$$
+
+The implementation in `src/gpu/prolongation_gpu.jl` provides `prolong_bilinear_gpu!(ef, ec)`. Each thread writes one fine-grid correction. For fine interior indices $(i,j)$ the coarse-array indices, including boundaries, are $I=\lfloor i/2\rfloor+1$ and $J=\lfloor j/2\rfloor+1$.
+
+| Fine interior index parity | Interpolation |
+|:--|:--|
+| Even $i$, even $j$ | Direct copy |
+| Odd $i$, even $j$ | Average in the first coordinate |
+| Even $i$, odd $j$ | Average in the second coordinate |
+| Odd $i$, odd $j$ | Bilinear average of four coarse values |
+
+The kernel retains the CPU reference arithmetic ordering and sizes the launch grid using $N_f$. Each thread reads one to four coarse values and writes a unique output. The parity-dependent branches may produce warp divergence; its performance impact is a subject for M2.4.4.
+
+### Numerical validation
+
+The three test scripts use seeded random Float64 inputs (`Random.seed!(1234)`), NaN-initialized device outputs, explicit synchronization before copying results to the host, and `CUDA.allowscalar(false)`. Numerical agreement with the in-place CPU reference is tested using `isapprox` with `rtol=1e-12` and `atol=1e-12`. All cases check finite output and input preservation. Random nonzero boundary values are included in the residual and prolongation tests to exercise boundary indexing, even though the model problem's coarse error equation uses homogeneous boundary conditions.
+
+| Component | Tested interior dimensions | Assertions passed |
+|:--|:--|--:|
+| Fused residual | $N=1,3,15,63,127,255,511,1023$ | 32/32 |
+| Full-weighting restriction | $N=3,7,15,63,127,255,511,1023$ | 32/32 |
+| Bilinear prolongation | $N_c=1,3,7,31,63,127,255,511$ | 32/32 |
+| Total | Eight grid cases per component | 96/96 |
+
+Residual cases check numerical agreement, finite output and preservation of both input arrays. Restriction and prolongation cases check numerical agreement, finite output, preservation of the input array and output dimensions. Small grids exercise the coarsest residual and transfers adjacent to the coarsest level.
+
+On December 3, 2026, all nine CPU and seven GPU regression scripts were reported passing (16 scripts in total, including the three new scripts). These are reported local test results. The maximum-error values printed by the tests were not supplied for inclusion in this report, so exact equality is not claimed.
+
+### M2.4.3 conclusions
+
+All three new standalone CUDA kernels have been validated against their CPU reference implementations on the tested grids. Together with the previously validated Poisson operator and red-black smoother, these provide the core computational components for a GPU-resident multigrid V-cycle. Component timings, launch tuning and comparisons belong to M2.4.4; GPU workspace management, coarse-grid solution, solution correction, integrated V-cycle and convergence validation are addressed in M2.4.5 and M2.4.6. No new runtime, bandwidth or solver-speedup claims are made here.
+
+## Milestone 2.4.4: Comparative GPU component benchmarking and launch tuning
+
+### Objectives and experimental design
+
+M2.4.4 measures the performance of the three newly validated CUDA components and evaluates launch geometry for all five GPU components. Experiments were executed on December 3, 2026 using Julia 1.10.14, Float64 arithmetic, 16 Julia threads, and the NVIDIA GeForce RTX 5090. The CPU reference for residual, restriction and prolongation is the serial, preallocated in-place implementation from M2.3; setting Julia to 16 threads does not parallelize these reference routines.
+
+All measurements use host wall-clock timing around a warmed-up operation, including CUDA synchronization for GPU measurements. Allocation, compilation and explicit host-device transfers are excluded from the timed regions. These measurements therefore represent synchronized operation latency rather than isolated kernel time. Ten repetitions are retained per combination, together with aggregate statistics. No hardware performance counters were collected.
+
+### CPU/GPU component benchmark
+
+The fixed $(32,8)$ block configuration was used for fine-grid interior dimensions $N=3,7,15,31,63,127,255,511,1023,2047,4095$. Residual and prolongation write $N^2$ output elements; restriction writes $((N-1)/2)^2$ elements. Inputs and outputs are preallocated. The CPU residual is copied to the GPU outside the measured region before benchmarking restriction so that the two restriction implementations receive identical inputs. All 33 component/grid comparisons passed the numerical checks and reported zero maximum absolute error for the sampled arrays.
+
+![Median CPU and GPU component latency. Both axes are logarithmic.](figures/m244_component_latency.png){#fig-m244-latency width=85%}
+
+![Component speedup relative to serial in-place CPU execution. Values above one favor the GPU.](figures/m244_component_speedup.png){#fig-m244-speedup width=85%}
+
+| Fine-grid $N$ | Residual speedup | Restriction speedup | Prolongation speedup |
+|---:|---:|---:|---:|
+| 63 | 0.05 | 0.04 | 0.09 |
+| 127 | 0.14 | 0.15 | 0.33 |
+| 255 | 0.82 | 0.46 | 1.58 |
+| 511 | 3.31 | 1.95 | 6.75 |
+| 1023 | 10.91 | 8.89 | 17.53 |
+| 2047 | 45.94 | 29.31 | 33.07 |
+| 4095 | 38.19 | 37.30 | 45.59 |
+
+Speedup is the CPU median runtime divided by the GPU median runtime. The first tested GPU-favorable dimension is $N=255$ for prolongation and $N=511$ for residual and restriction. These are sampled crossover points, not exact thresholds. The largest observed residual speedup is 45.94 at $N=2047$; restriction and prolongation reach 37.30 and 45.59, respectively, at $N=4095$. CPU runtime increases sharply from $N=1023$ to $2047$; a change in cache effectiveness is a plausible explanation but was not established by hardware measurements.
+
+At small grids the synchronized GPU latency is typically around 20–28 microseconds, with notable exceptions. At $N=3$ restriction, the ten measurements range from 46.248 to 126.491 microseconds (median 84.270); at $N=31$ residual they range from 37.359 to 329.123 microseconds (median 85.485). These are not simply single isolated outliers. Coarse-level launch overhead is therefore important, but a CPU/GPU switching strategy would also have to account for data transfer costs. These timings alone do not establish such a strategy.
+
+### Parameterized launches and regression testing
+
+All five CUDA wrappers now accept the optional keyword `threads=(32, 8)`. The original default is preserved and only the launch wrappers were modified; the numerical kernel bodies are unchanged. The seven pre-existing GPU regression scripts were reported passing after this refactor. The new `tests/test_launch_config_gpu.jl` exercises the five components on five grids ($N=3,31,63,127,511$) using seven block configurations, for 175 component/grid/block combinations and 770 passing assertions. Tests check numerical equivalence to CPU references, finite output, input preservation and, where applicable, unchanged boundary values and output dimensions.
+
+| Block shape | Threads per block | Warps per block |
+|:--|---:|---:|
+| (8, 8) | 64 | 2 |
+| (16, 8) | 128 | 4 |
+| (32, 4) | 128 | 4 |
+| (16, 16) | 256 | 8 |
+| (32, 8) | 256 | 8 |
+| (64, 4) | 256 | 8 |
+| (32, 16) | 512 | 16 |
+
+Julia's column-major storage motivates mapping the first array dimension to the CUDA x coordinate. Warp-aligned block widths may favor contiguous memory accesses; the experiment does not directly measure coalescing or occupancy.
+
+### Comparative launch benchmark
+
+The launch benchmark evaluates all five components, seven block geometries and eight fine-grid dimensions ($N=3,31,127,255,511,1023,2047,4095$), for 280 aggregate observations and 2,800 individual timing measurements. Each configuration is warmed up and checked against the default GPU configuration on the same input; every comparison passed the specified `rtol=1e-12`, `atol=1e-12` tolerance. Configurations rotate in execution order across ten rounds. The solution array is restored before each red-black sweep, outside the timed region. The red-black wrapper executes both color passes; its archived `output_points` field counts the padded array, not the number of interior updates.
+
+![All measured launch speedups against the (32, 8) default. Each cell is a ratio of medians; red denotes slower and blue faster.](figures/m244_launch_heatmap.png){#fig-m244-launch width=85%}
+
+The default has the lowest observed median in 10 of 40 component/grid cases; its runtime is no more than 5% above the fastest tested median in 25 cases and no more than 10% above it in 29 cases. The table reports the largest observed runtime reduction for each component over the tested grid sizes, calculated as $100(1-t_{best}/t_{default})$.
+
+| Component | $N$ | Best block | Default median (ms) | Best median (ms) | Reduction (%) |
+|:--|---:|:--|---:|---:|---:|
+| Operator | 2047 | (16, 8) | 0.112778 | 0.076270 | 32.37 |
+| Red-black | 3 | (32, 16) | 0.031672 | 0.023205 | 26.73 |
+| Residual | 127 | (32, 4) | 0.019423 | 0.017073 | 12.10 |
+| Restriction | 511 | (32, 16) | 0.035791 | 0.022419 | 37.36 |
+| Prolongation | 511 | (16, 8) | 0.034114 | 0.027699 | 18.80 |
+
+At $N=4095$, the default wins for operator, residual and prolongation. The maximum improvements for red-black and restriction are only 0.82% and 0.33%, respectively. No single alternative block wins consistently across the kernels and grid sizes.
+
+### Raw timing variability
+
+![Individual synchronized timings for three selected comparisons. The vertical scales are logarithmic and differ by panel.](figures/m244_launch_variability.png){#fig-m244-variability width=85%}
+
+Large apparent restriction and operator gains coincide with substantial timing variability and nearly identical minima. For example, at $N=511$, restriction medians of 35.791 and 22.419 microseconds have minima of 20.036 and 20.037 microseconds. At $N=2047$, prolongation with block (32, 16) reduces the median by 14.72%, has a smaller sample standard deviation and wins nine of ten rounds; the benefit does not persist at $N=4095$. These results support further investigation rather than universal launch tuning. Independent runs and device-event timing could distinguish geometry effects from host scheduling, synchronization and clock variation. Selecting the lowest median among seven alternatives can exaggerate improvements.
+
+### M2.4.4 conclusions
+
+Retain $(32,8)$ as the default for all five CUDA components in M2.4.5. The launch study supports this as a practical, robust choice for the tested workload, not a proof that the configuration is universally optimal. Adaptive block selection is deferred. The following milestones address GPU-resident workspace management, coarse-grid solution, correction, recursive V-cycle integration and convergence validation. Component acceleration is not a complete-solver speedup; that comparison requires equivalent convergence criteria and a full solver experiment.
+
+The four archived CSVs contain 33 component summaries, 330 component timing pairs, 280 launch summaries and 2,800 launch timings. All groups contain ten repetitions; aggregate medians were independently reproduced from the raw CSVs to floating-point precision. The static plots can be regenerated without GPU access.
+
+# Complete GPU multigrid solver and comparative performance
+
+The validated CUDA components are combined into a GPU-resident V-cycle and a residual-controlled iterative solver. The final comparison measures time to convergence, rather than extrapolating component speedups.
+
+## Milestone 2.4.5: GPU-resident multigrid V-cycle
+
+### Implementation and numerical validation
+
+The complete recursive V-cycle integrates the CUDA red-black smoother, fused residual, full-weighting restriction and bilinear prolongation. A GPU workspace mirrors the M2.3 CPU workspace, with preallocated residual, restricted residual, padded coarse correction and fine correction arrays at each non-coarsest level. The fine-grid correction and direct one-unknown coarse solve are additional CUDA kernels. Julia manages recursion on the host while grid arrays remain device-resident; coarse corrections are reset to zero on each visit. The existing default block shape $(32,8)$ is retained. The coarsest solve assumes homogeneous Dirichlet boundaries.
+
+The new `tests/test_vcycle_gpu.jl` was reported passing all 308 assertions, including CPU/GPU equivalence, workspace reuse, boundary preservation, launch configurations and residual reduction. Scalar GPU indexing is disabled during validation. All 50 aggregate benchmark observations report zero maximum absolute solution difference at recorded precision and equivalent relative residuals across the five implementations. This is evidence for agreement on the tested inputs, not a guarantee of bitwise equivalence on arbitrary problems.
+
+### Experimental procedure
+
+The experiment used Julia 1.10.14, 16 Julia threads, NVIDIA GeForce RTX 5090, Float64 arithmetic, ten repetitions per method and grid, and two pre- and two post-smoothing sweeps. The original allocating CPU V-cycle, serial preallocated CPU workspace, CPU workspace with adaptive threading, GPU-resident V-cycle and transfer-inclusive GPU V-cycle were compared. Workspace construction and compilation are excluded. GPU timings include synchronization; the transfer-inclusive case additionally copies inputs to the device and the resulting solution back to the host using preallocated buffers. The CSV contains medians and minima, not raw timing replicates. Speedups use ratios of medians.
+
+![Complete V-cycle latency on logarithmic axes.](figures/m245_vcycle_latency.png){#fig-m245-latency width=85%}
+
+
+![GPU speedup against the fastest CPU median at each grid size.](figures/m245_speedup_best_cpu.png){#fig-m245-best width=85%}
+
+| $N$ | CPU baseline (ms) | Best CPU (ms) | GPU resident (ms) | GPU transfer (ms) | Resident vs. baseline | Resident vs. best CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 63 | 0.081 | 0.037 | 0.729 | 0.882 | 0.11 | 0.05 |
+| 127 | 0.240 | 0.125 | 0.779 | 1.055 | 0.31 | 0.16 |
+| 255 | 0.885 | 0.527 | 0.933 | 1.336 | 0.95 | 0.56 |
+| 511 | 3.373 | 2.058 | 1.073 | 1.769 | 3.14 | 1.92 |
+| 1023 | 15.401 | 7.460 | 1.339 | 3.071 | 11.50 | 5.57 |
+| 2047 | 71.176 | 26.160 | 1.399 | 8.516 | 50.87 | 18.70 |
+
+The first sampled grid favorable to the GPU, even with transfers, is $N=511$ (261,121 unknowns). At $N=2047$ (4,190,209 unknowns), the GPU-resident V-cycle is 50.87 times faster than the original CPU V-cycle and 18.70 times faster than the fastest measured CPU method. Between $N=511$ and $N=2047$, the number of unknowns increases by 16.05 times, while resident GPU latency increases from 1.073 to 1.399 ms (30.4%). This is consistent with fixed launch overhead and increasing device utilization, but hardware counters were not collected and the observed scaling should not be extrapolated indefinitely.
+
+
+At $N=2047$, including transfers increases the median from 1.399 to 8.516 ms. The difference of 7.117 ms represents 83.6% of the transfer-inclusive median. This is an estimate of additional overhead from two separate timing medians, not a direct profile of transfer time. Even with transfers, the GPU is 3.07 times faster than the best CPU method at this grid size. For repeated V-cycles, the measured gap motivates retaining the solution, source term and workspace on the device between iterations.
+
+
+The relative residual after the first V-cycle approaches 0.0689 at larger grid sizes, corresponding to about 93.1% initial residual reduction from a zero initial approximation. It does not establish a constant reduction factor for later cycles. Full convergence to the Phase 1 tolerance of $10^{-8}$, including residual norm reductions and the associated synchronization, is measured in M2.4.6 below.
+
+### M2.4.5 conclusions
+
+The GPU-resident workspace and complete V-cycle deliver numerical agreement with the CPU and substantial measured acceleration at large grid sizes. The results quantify V-cycle latency, not time to convergence. M2.4.6 integrates residual-based stopping, validates the full GPU solver against CPU and independent discrete references, and benchmarks complete solves using equivalent stopping criteria.
+
+
+## Milestone 2.4.6: Complete GPU multigrid solver
+
+### Solver implementation and stopping criterion
+
+The complete solver, implemented in `src/gpu/solver_gpu.jl`, repeatedly calls the validated GPU-resident V-cycle from M2.4.5. It modifies the solution in place using a preallocated GPU workspace and returns a named tuple containing the cycle count, final residual and convergence flag. The relative residual is evaluated before the first cycle and after each subsequent cycle; the source norm is computed once. For a zero source norm, the absolute residual is used instead. The stopping criterion is $\rho<10^{-8}$, with at most 50 cycles. Nonfinite residuals or exhaustion of the cycle limit without convergence return a false convergence flag.
+
+Grid arrays and residuals remain on the GPU throughout the iterative solve. The finest-level workspace residual is reused for convergence checks (with a separate buffer option for the one-unknown case). Norm reductions return scalars to the host, which controls iteration and recursion. Device residency therefore avoids full-grid transfers between cycles but does not eliminate synchronization or kernel launch overhead.
+
+### Numerical validation
+
+The new `tests/test_solver_gpu.jl` was reported passing all 161 assertions on December 3, 2026; the full project regression sequence was also reported passing. Scalar GPU indexing is disabled.
+
+| Test group | Cases | Assertions passed |
+|:--|:--|--:|
+| Constant source, CPU comparison, boundary preservation and workspace reuse | $N=1,3,7,15,31,63,127,255,511,1023,2047$ | 143 |
+| Independent sparse direct discrete reference | $N=15$, seeded random normal source | 3 |
+| Manufactured discrete solution | $N=7,63,255$ | 9 |
+| Stopping conditions | Cycle limits, zero source, nonfinite source | 6 |
+| Total | | 161 |
+
+The sparse reference uses the Kronecker sum of one-dimensional tridiagonal Dirichlet operators divided by $h^2$. The test requires relative solution difference below $10^{-7}$ and relative discrete residual below $10^{-8}$. The manufactured solution samples $\sin(\pi x)\sin(\pi y)$ and constructs the source by applying the discrete Poisson operator; the same solution-error and residual thresholds are enforced. These tests validate the discrete solver, not continuum discretization error. Actual direct-reference error magnitudes were not supplied, so passing thresholds are reported instead.
+
+### Complete-solver benchmark methodology
+
+The experiment used the AMD Ryzen 9 9950X / NVIDIA GeForce RTX 5090 system, Julia 1.10.14, 16 Julia threads, one BLAS thread, Float64 arithmetic and CUDA block $(32,8)$. The problem is homogeneous Dirichlet Poisson with $f=1$ and a zero initial solution. All implementations use two pre- and two post-smoothing sweeps, the same residual tolerance and cycle limit. Ten grids from $N=3$ through $N=2047$ are tested.
+
+The five methods are CPU Baseline (allocating serial), CPU Workspace (preallocated serial), CPU Combined (preallocated with adaptive threaded smoothing), GPU Resident (device-resident solve), and GPU Transfer (one upload of each input and one download of the converged solution using preallocated buffers). GPU Transfer does not transfer grid arrays after each cycle. CPU Combined parallelizes smoothing adaptively, not every solver operation.
+
+All implementations are warmed up and checked against the CPU baseline and a separately evaluated CPU residual before timing. Every timed solve must report convergence. Ten repetitions rotate method order; garbage collection and initial-solution reset are excluded from timing except for the input upload in GPU Transfer. GPU timings include synchronization. Workspace/buffer construction is excluded from solve timings and measured separately using three repetitions. Algorithm-internal baseline allocations remain included. The CSV records medians, minima, cycle ranges, maximum timed residuals, independently checked warm-up residuals and maximum absolute warm-up solution differences. Raw timing repetitions are not archived for this experiment.
+
+### Time to convergence
+
+![Complete solver median execution time on logarithmic axes.](figures/m246_execution_time.png){#fig-m246-time width=85%}
+
+| $N$ | Baseline (ms) | Workspace (ms) | Combined (ms) | Resident (ms) | Transfer (ms) | Cycles |
+|---:|---:|---:|---:|---:|---:|---:|
+| 3 | 0.012 | 0.006 | 0.006 | 1.420 | 1.638 | 5 |
+| 7 | 0.024 | 0.012 | 0.013 | 3.078 | 3.315 | 7 |
+| 15 | 0.058 | 0.025 | 0.026 | 4.170 | 4.490 | 7 |
+| 31 | 0.184 | 0.068 | 0.068 | 4.756 | 4.957 | 7 |
+| 63 | 0.549 | 0.221 | 0.239 | 6.076 | 6.677 | 7 |
+| 127 | 1.758 | 0.825 | 0.823 | 5.783 | 6.174 | 7 |
+| 255 | 6.551 | 3.517 | 3.530 | 6.189 | 7.536 | 7 |
+| 511 | 33.446 | 13.599 | 13.697 | 10.147 | 10.060 | 7 |
+| 1023 | 141.705 | 64.129 | 59.950 | 10.777 | 12.507 | 7 |
+| 2047 | 679.436 | 372.077 | 228.468 | 13.070 | 20.214 | 7 |
+
+All 50 method/grid configurations and 500 timed solves converged. All methods required five V-cycles at $N=3$ and seven at every larger tested grid size. The largest relative residual was $4.1022\times10^{-9}$ at $N=255$. All independently checked warm-up residuals were below tolerance; all warm-up solution differences from the baseline were recorded as zero. GPU norm reductions can differ at roundoff level even when solution arrays agree. The results support mesh-independent convergence for the tested problem and preserved numerical behavior under acceleration.
+
+
+### Speedup and CPU/GPU crossover
+
+Speedup is the reference median solve time divided by the comparison median. The best CPU reference is selected at each grid size from the three tested CPU methods, not an exhaustive optimization of the processor.
+
+![Cumulative speedup against the original CPU solver.](figures/m246_speedup_baseline.png){#fig-m246-base width=85%}
+
+![GPU speedup against the fastest tested CPU solver at each dimension.](figures/m246_speedup_best_cpu.png){#fig-m246-best width=85%}
+
+| $N$ | Resident vs. baseline | Resident vs. best CPU | Transfer vs. baseline | Transfer vs. best CPU |
+|---:|---:|---:|---:|---:|
+| 127 | 0.30 | 0.14 | 0.28 | 0.13 |
+| 255 | 1.06 | 0.57 | 0.87 | 0.47 |
+| 511 | 3.30 | 1.34 | 3.32 | 1.35 |
+| 1023 | 13.15 | 5.56 | 11.33 | 4.79 |
+| 2047 | 51.98 | 17.48 | 33.61 | 11.30 |
+
+At $N=255$, GPU Resident first exceeds the original CPU baseline. At $N=511$, both GPU methods first exceed the fastest CPU median. These are sampled crossover points, not exact or universal thresholds. At $N=2047$ (4,190,209 unknowns), GPU Resident converges in 13.070 ms compared with 679.436 ms for the original serial CPU solver and 228.468 ms for the fastest tested CPU solver. This corresponds to 51.98-fold cumulative acceleration, 17.48-fold acceleration over the best tested CPU implementation, and a 98.08% time reduction relative to the baseline. GPU Transfer converges in 20.214 ms, achieving speedups of 33.61 and 11.30 against these respective CPU references.
+
+Between $N=511$ and $N=2047$, the number of unknowns increases 16.05-fold. The CPU baseline median increases 20.31-fold, whereas GPU Resident increases only 1.29-fold. Fixed launch overhead and increasing effective parallel utilization are plausible contributors. The measurements do not establish an asymptotic GPU scaling law or identify hardware utilization directly.
+
+### Transfers, setup and convergence-check overhead
+
+![Separately measured CPU workspace and GPU buffer/workspace setup medians.](figures/m246_setup_time.png){#fig-m246-setup width=85%}
+
+At $N=2047$, CPU workspace setup has a median of 0.321 ms; GPU setup has a median of 6.719 ms, including allocation of both top-level device arrays, initial input upload and workspace construction. Adding the GPU setup median directly to GPU Transfer solve time would double-count the initial uploads. The warmed setup measurement does not characterize cold CUDA-context startup or compilation.
+
+The difference between GPU Transfer and GPU Resident solve medians at $N=2047$ is 7.143 ms, an estimate of additional overhead rather than a direct transfer profile. At $N=511$, the transfer-inclusive median is 0.087 ms lower than the resident median; this small reversal is consistent with timing variability and does not establish that transfers accelerate the solver.
+
+The M2.4.5 GPU Resident single-cycle median at $N=2047$ is 1.399 ms. Seven times that median is 9.795 ms, versus the measured complete-solve median of 13.070 ms. The difference of approximately 3.276 ms illustrates additional complete-solve costs, including initial and seven subsequent residual checks, norm reductions and host control. However, M2.4.5 uses a random source and independent single-cycle timing, whereas M2.4.6 uses a constant source and repeated cycles. The difference cannot isolate convergence-check overhead. Resident speedup relative to the fastest CPU is 18.70 for one V-cycle and 17.48 for the complete solve at this grid size: substantial large-grid acceleration is retained at solver level.
+
+### M2.4.6 conclusions
+
+The GPU-resident solver meets the same stopping criterion as the CPU implementations, passes independent discrete-reference tests and delivers substantial acceleration at large grids. Keeping the full iteration on the GPU amortizes data transfers over all cycles. The CPU implementations remain useful for smaller problems and as numerical references.
+
+# Discussion and conclusions
+
+The project demonstrates two complementary forms of efficiency. The five-point discretization transforms the Poisson boundary-value problem into a sparse linear system; red-black relaxation and coarse-grid correction exploit its structure to reduce oscillatory and smooth errors. The reference solver reached a relative residual below $10^{-8}$ in seven cycles on the tested grids from $N=7$ through $N=255$, and agreed with an independent sparse direct solution at $N=15$ to a relative difference of $2.327823\times10^{-9}$. With a nearly constant cycle count and a geometric grid hierarchy, the expected algorithmic work is linear in the number of unknowns. These numerical properties motivate, but are distinct from, the observed hardware speedups.
+
+Phase 2 progressively optimized the validated matrix-free multigrid algorithm without changing its mathematical formulation. CPU profiling identified repeated allocations, residual evaluation, grid transfers and smoothing as substantial costs. Threading benefited sufficiently large grids but introduced scheduling costs on coarse grids; adaptive smoothing and reusable workspace improved the CPU implementation. CUDA component validation, launch experiments and integration then enabled a complete device-resident V-cycle and iterative solver.
+
+The final experiment provides a controlled comparison of cumulative improvements on the same system, source, initial condition and stopping criterion. The original CPU algorithm is remeasured in this experiment rather than combining timings from earlier runs with different Julia versions or experimental conditions.
+
+| Implementation at $N=2047$ | Median solve (ms) | Speedup vs. baseline |
+|:--|--:|--:|
+| CPU Baseline | 679.436 | 1.00 |
+| CPU Workspace | 372.077 | 1.83 |
+| CPU Combined | 228.468 | 2.97 |
+| GPU Resident | 13.070 | 51.98 |
+| GPU Transfer | 20.214 | 33.61 |
+
+The major numerical result is that all five implementations reach the same tolerance in seven V-cycles from $N=7$ through $N=2047$, with no observed warm-up solution difference. The major computational result is a nearly 52-fold speedup relative to the original CPU implementation and 17.48-fold speedup relative to the fastest tested CPU method at the largest grid. The mathematical implementation, validation and comparative performance objectives of the project are met.
+
+These conclusions are specific to the model Poisson problem, tested grids, double precision, available hardware and software, and measured configurations. Residual convergence does not imply equivalent continuum solution error; no new discretization-error study is claimed. The experiment does not establish optimal GPU launch geometry or CPU thread count. Raw full-solver repetitions and hardware counters are unavailable, so small timing differences should not be overinterpreted.
+
+Future work includes a problem-size-aware CPU/GPU backend selector, separate instrumentation of convergence reductions and kernel-launch latency, GPU hardware-counter profiling, experiments beyond $N=2047$, and mixed precision with independently justified stopping and accuracy requirements. These are extensions, not prerequisites for the present validated solver.
+
+# Appendix A: Project milestones
+
+| Milestone | Objective | Status |
+|:--|:--|:--|
+| Phase 1 | Mathematical formulation, CPU reference, independent discrete validation | Complete |
+| M2.1 | Sequential CPU benchmark, statistical profiling, component measurements | Complete |
+| M2.2 | Multithreaded red-black smoothing and thread scaling | Complete |
+| M2.3 | In-place operations and preallocated multigrid workspace | Experiments and analysis complete |
+| M2.4.0 | Directory refactoring for CPU and GPU implementations | Complete |
+| M2.4.1 | CUDA environment, vector addition and Poisson operator validation and benchmarking | Experiments and analysis complete |
+| M2.4.2 | Red-black Gauss–Seidel CUDA kernels | Experiments and analysis complete |
+| M2.4.3 | Fused residual, restriction and prolongation CUDA kernels | Implementation and validation complete |
+| M2.4.4 | Comparative GPU component benchmarking and launch tuning | Experiments and analysis complete |
+| M2.4.5 | Complete GPU-resident multigrid V-cycle | Experiments and analysis complete |
+| M2.4.6 | Complete GPU multigrid solver and convergence benchmarking | Experiments and analysis complete |
+| M2.6 | Comparative numerical and performance analysis | Complete; integrated into final discussion |
+| M2.7 | Final report and reproducibility review | Integrated and compact reports assembled; final rendering and review pending |
+
+For each implementation, the main comparison metrics are the relative residual, number of V-cycles, numerical agreement with the reference solution, median solve time, median V-cycle time, and relevant allocation measurements. Speedup is defined as the baseline sequential CPU median runtime divided by the median runtime of the comparison implementation on the same problem with equivalent accuracy requirements. Comparisons against optimized CPU versions also help separate memory-management improvements from parallel speedup.
+
+# Appendix B: Reproducibility
+
+The complete source, tests, benchmark scripts, archived CSV files and plotting scripts are retained in the repository. The comprehensive `docs/report_final.qmd` includes detailed historical reproduction commands and omitted intermediate tables/figures. All commands below run from `M466/project`.
+
+Use the repository Julia environment; CPU historical experiments used Julia 1.10.3, and CUDA experiments used 1.10.14 with the recorded package versions.
+
+```bash
+julia --project=.. -e 'using Pkg; Pkg.instantiate()'
+julia --project=.. -e 'using CUDA; CUDA.versioninfo(); @show CUDA.functional()'
+```
+
+Full regression testing (CUDA-capable system required):
+
+```bash
+for test in tests/test_*.jl tests/validate_solver.jl; do
+    julia --project=.. --threads=16 "$test" || exit 1
+done
+```
+
+The principal benchmark scripts are listed below. Execute each with `julia --project=.. --threads=T benchmarks/SCRIPT.jl`, selecting the thread count indicated. Run the GPU experiments under Julia 1.10.14.
+
+| Milestone | Benchmark script(s), without extension | Threads |
+|:--|:--|:--|
+| M2.1 | `benchmark_cpu`, `profile_cpu`, `benchmark_components` | 1 |
+| M2.2 | `benchmark_threaded`, `benchmark_static`, `benchmark_thread_overhead`, `benchmark_thread_overhead_static`, `benchmark_adaptive` | 1, 2, 4, 8, 16, 32 |
+| M2.3 | `benchmark_workspace`, `benchmark_workspace_solver` | 1, 2, 4, 8, 16, 32 |
+| M2.4.1 | `benchmark_operator_gpu` | 1 |
+| M2.4.2 | `benchmark_redblack_gpu` | 16 |
+| M2.4.4 | `benchmark_components_gpu`, `benchmark_launch_config_gpu` | 16 |
+| M2.4.5 | `benchmark_vcycle_gpu` | 16 |
+| M2.4.6 | `benchmark_solver_gpu` | 16 |
+
+The M2.3 shell scripts in `scripts/` automate the thread-count sweeps. The final complete-solver experiment is reproduced with:
+
+```bash
+julia --project=.. --threads=16 benchmarks/benchmark_solver_gpu.jl
+```
+
+The archived data in `docs/data/` underpin the static report figures. Regenerate them without GPU access using Python 3 (Matplotlib, pandas and NumPy):
+
+```bash
+for script in docs/plot_m*.py; do
+    python3 "$script" || exit 1
+done
+```
+
+Fresh benchmark results are written to `results/`. Do not replace the archived report CSVs without updating the static tables and conclusions. The original M2.4.6 file contains 50 aggregate observations; M2.4.4 also retains raw timing repetitions. Other historical experiments generally retain aggregate statistics rather than raw repetitions. No hardware performance counters were collected.
+
+Render the compact report without executing benchmarks:
+
+```bash
+quarto render docs/report_final_compact.qmd --to html
+quarto render docs/report_final_compact.qmd --to pdf
+```
+
+The comprehensive report remains the technical record of all experiments, including the full exploratory tables, omitted figures, and the original reproduction sequences.
