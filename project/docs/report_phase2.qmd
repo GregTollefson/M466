@@ -20,9 +20,9 @@ execute:
 
 # Introduction
 
-Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the sequential CPU benchmark and profiling experiments (Milestone 2.1), CPU multithreading (Milestone 2.2), in-place operations and preallocated workspace (Milestone 2.3), the first custom CUDA kernels and GPU operator benchmark (Milestone 2.4.1), the CUDA red-black Gauss–Seidel smoother (Milestone 2.4.2), and the CUDA residual and grid-transfer kernels (Milestone 2.4.3).
+Phase 1 developed and validated a matrix-free geometric multigrid solver for the two-dimensional Poisson equation. Phase 2 investigates computational performance, memory management, and parallel execution on CPU and GPU hardware. This report documents the sequential CPU benchmark and profiling experiments (Milestone 2.1), CPU multithreading (Milestone 2.2), in-place operations and preallocated workspace (Milestone 2.3), the first custom CUDA kernels and GPU operator benchmark (Milestone 2.4.1), the CUDA red-black Gauss–Seidel smoother (Milestone 2.4.2), the CUDA residual and grid-transfer kernels (Milestone 2.4.3), comparative launch tuning (Milestone 2.4.4), the GPU-resident V-cycle (Milestone 2.4.5), and the complete GPU solver (Milestone 2.4.6).
 
-The central objective is to distinguish the numerical efficiency of multigrid from the performance gains attributable to implementation improvements, CPU multithreading, and GPU acceleration. The original sequential solver is retained as a numerical and performance reference.
+The central objective is to distinguish the numerical efficiency of multigrid from the performance gains attributable to implementation improvements, CPU multithreading, and GPU acceleration. The original sequential solver is retained as a numerical and performance reference. The final Float64 experiment solves 4,190,209 unknowns in 13.070 ms using the GPU-resident implementation, a 51.98-fold speedup over the original CPU solver and 17.48-fold speedup over the fastest tested CPU method at the same residual tolerance.
 
 # Numerical formulation and reference implementation
 
@@ -1206,12 +1206,117 @@ At $N=2047$, including transfers increases the median from 1.399 to 8.516 ms. Th
 
 ![Relative residual after one V-cycle; all methods overlap.](figures/m245_relative_residual.png){#fig-m245-residual width=95%}
 
-The relative residual after the first V-cycle approaches 0.0689 at larger grid sizes, corresponding to about 93.1% initial residual reduction from a zero initial approximation. It does not establish a constant reduction factor for later cycles. Full convergence to the Phase 1 tolerance of $10^{-8}$, including residual norm reductions and the associated synchronization, must be measured in the next solver milestone.
+The relative residual after the first V-cycle approaches 0.0689 at larger grid sizes, corresponding to about 93.1% initial residual reduction from a zero initial approximation. It does not establish a constant reduction factor for later cycles. Full convergence to the Phase 1 tolerance of $10^{-8}$, including residual norm reductions and the associated synchronization, is measured in M2.4.6 below.
 
 ## M2.4.5 conclusions
 
-The GPU-resident workspace and complete V-cycle deliver numerical agreement with the CPU and substantial measured acceleration at large grid sizes. The results quantify V-cycle latency, not time to convergence. The next milestone (M2.4.6) will integrate residual-based stopping, validate the full GPU solver against CPU and independent discrete references, and benchmark complete solves using equivalent stopping criteria.
+The GPU-resident workspace and complete V-cycle deliver numerical agreement with the CPU and substantial measured acceleration at large grid sizes. The results quantify V-cycle latency, not time to convergence. M2.4.6 integrates residual-based stopping, validates the full GPU solver against CPU and independent discrete references, and benchmarks complete solves using equivalent stopping criteria.
 
+
+# Milestone 2.4.6: Complete GPU multigrid solver
+
+## Solver implementation and stopping criterion
+
+The complete solver, implemented in `src/gpu/solver_gpu.jl`, repeatedly calls the validated GPU-resident V-cycle from M2.4.5. It modifies the solution in place using a preallocated GPU workspace and returns a named tuple containing the cycle count, final residual and convergence flag. The relative residual is evaluated before the first cycle and after each subsequent cycle; the source norm is computed once. For a zero source norm, the absolute residual is used instead. The stopping criterion is $\rho<10^{-8}$, with at most 50 cycles. Nonfinite residuals or exhaustion of the cycle limit without convergence return a false convergence flag.
+
+Grid arrays and residuals remain on the GPU throughout the iterative solve. The finest-level workspace residual is reused for convergence checks (with a separate buffer option for the one-unknown case). Norm reductions return scalars to the host, which controls iteration and recursion. Device residency therefore avoids full-grid transfers between cycles but does not eliminate synchronization or kernel launch overhead.
+
+## Numerical validation
+
+The new `tests/test_solver_gpu.jl` was reported passing all 161 assertions on December 3, 2026; the full project regression sequence was also reported passing. Scalar GPU indexing is disabled.
+
+| Test group | Cases | Assertions passed |
+|:--|:--|--:|
+| Constant source, CPU comparison, boundary preservation and workspace reuse | $N=1,3,7,15,31,63,127,255,511,1023,2047$ | 143 |
+| Independent sparse direct discrete reference | $N=15$, seeded random normal source | 3 |
+| Manufactured discrete solution | $N=7,63,255$ | 9 |
+| Stopping conditions | Cycle limits, zero source, nonfinite source | 6 |
+| Total | | 161 |
+
+The sparse reference uses the Kronecker sum of one-dimensional tridiagonal Dirichlet operators divided by $h^2$. The test requires relative solution difference below $10^{-7}$ and relative discrete residual below $10^{-8}$. The manufactured solution samples $\sin(\pi x)\sin(\pi y)$ and constructs the source by applying the discrete Poisson operator; the same solution-error and residual thresholds are enforced. These tests validate the discrete solver, not continuum discretization error. Actual direct-reference error magnitudes were not supplied, so passing thresholds are reported instead.
+
+## Complete-solver benchmark methodology
+
+The experiment used the AMD Ryzen 9 9950X / NVIDIA GeForce RTX 5090 system, Julia 1.10.14, 16 Julia threads, one BLAS thread, Float64 arithmetic and CUDA block $(32,8)$. The problem is homogeneous Dirichlet Poisson with $f=1$ and a zero initial solution. All implementations use two pre- and two post-smoothing sweeps, the same residual tolerance and cycle limit. Ten grids from $N=3$ through $N=2047$ are tested.
+
+The five methods are CPU Baseline (allocating serial), CPU Workspace (preallocated serial), CPU Combined (preallocated with adaptive threaded smoothing), GPU Resident (device-resident solve), and GPU Transfer (one upload of each input and one download of the converged solution using preallocated buffers). GPU Transfer does not transfer grid arrays after each cycle. CPU Combined parallelizes smoothing adaptively, not every solver operation.
+
+All implementations are warmed up and checked against the CPU baseline and a separately evaluated CPU residual before timing. Every timed solve must report convergence. Ten repetitions rotate method order; garbage collection and initial-solution reset are excluded from timing except for the input upload in GPU Transfer. GPU timings include synchronization. Workspace/buffer construction is excluded from solve timings and measured separately using three repetitions. Algorithm-internal baseline allocations remain included. The CSV records medians, minima, cycle ranges, maximum timed residuals, independently checked warm-up residuals and maximum absolute warm-up solution differences. Raw timing repetitions are not archived for this experiment.
+
+## Time to convergence
+
+![Complete solver median execution time on logarithmic axes.](figures/m246_execution_time.png){#fig-m246-time width=95%}
+
+| $N$ | Baseline (ms) | Workspace (ms) | Combined (ms) | Resident (ms) | Transfer (ms) | Cycles |
+|---:|---:|---:|---:|---:|---:|---:|
+| 3 | 0.012 | 0.006 | 0.006 | 1.420 | 1.638 | 5 |
+| 7 | 0.024 | 0.012 | 0.013 | 3.078 | 3.315 | 7 |
+| 15 | 0.058 | 0.025 | 0.026 | 4.170 | 4.490 | 7 |
+| 31 | 0.184 | 0.068 | 0.068 | 4.756 | 4.957 | 7 |
+| 63 | 0.549 | 0.221 | 0.239 | 6.076 | 6.677 | 7 |
+| 127 | 1.758 | 0.825 | 0.823 | 5.783 | 6.174 | 7 |
+| 255 | 6.551 | 3.517 | 3.530 | 6.189 | 7.536 | 7 |
+| 511 | 33.446 | 13.599 | 13.697 | 10.147 | 10.060 | 7 |
+| 1023 | 141.705 | 64.129 | 59.950 | 10.777 | 12.507 | 7 |
+| 2047 | 679.436 | 372.077 | 228.468 | 13.070 | 20.214 | 7 |
+
+All 50 method/grid configurations and 500 timed solves converged. All methods required five V-cycles at $N=3$ and seven at every larger tested grid size. The largest relative residual was $4.1022\times10^{-9}$ at $N=255$. All independently checked warm-up residuals were below tolerance; all warm-up solution differences from the baseline were recorded as zero. GPU norm reductions can differ at roundoff level even when solution arrays agree. The results support mesh-independent convergence for the tested problem and preserved numerical behavior under acceleration.
+
+![V-cycles required to reach the same residual tolerance; the five methods overlap.](figures/m246_convergence_cycles.png){#fig-m246-cycles width=95%}
+
+## Speedup and CPU/GPU crossover
+
+Speedup is the reference median solve time divided by the comparison median. The best CPU reference is selected at each grid size from the three tested CPU methods, not an exhaustive optimization of the processor.
+
+![Cumulative speedup against the original CPU solver.](figures/m246_speedup_baseline.png){#fig-m246-base width=95%}
+
+![GPU speedup against the fastest tested CPU solver at each dimension.](figures/m246_speedup_best_cpu.png){#fig-m246-best width=95%}
+
+| $N$ | Resident vs. baseline | Resident vs. best CPU | Transfer vs. baseline | Transfer vs. best CPU |
+|---:|---:|---:|---:|---:|
+| 127 | 0.30 | 0.14 | 0.28 | 0.13 |
+| 255 | 1.06 | 0.57 | 0.87 | 0.47 |
+| 511 | 3.30 | 1.34 | 3.32 | 1.35 |
+| 1023 | 13.15 | 5.56 | 11.33 | 4.79 |
+| 2047 | 51.98 | 17.48 | 33.61 | 11.30 |
+
+At $N=255$, GPU Resident first exceeds the original CPU baseline. At $N=511$, both GPU methods first exceed the fastest CPU median. These are sampled crossover points, not exact or universal thresholds. At $N=2047$ (4,190,209 unknowns), GPU Resident converges in 13.070 ms compared with 679.436 ms for the original serial CPU solver and 228.468 ms for the fastest tested CPU solver. This corresponds to 51.98-fold cumulative acceleration, 17.48-fold acceleration over the best tested CPU implementation, and a 98.08% time reduction relative to the baseline. GPU Transfer converges in 20.214 ms, achieving speedups of 33.61 and 11.30 against these respective CPU references.
+
+Between $N=511$ and $N=2047$, the number of unknowns increases 16.05-fold. The CPU baseline median increases 20.31-fold, whereas GPU Resident increases only 1.29-fold. Fixed launch overhead and increasing effective parallel utilization are plausible contributors. The measurements do not establish an asymptotic GPU scaling law or identify hardware utilization directly.
+
+## Transfers, setup and convergence-check overhead
+
+![Separately measured CPU workspace and GPU buffer/workspace setup medians.](figures/m246_setup_time.png){#fig-m246-setup width=95%}
+
+At $N=2047$, CPU workspace setup has a median of 0.321 ms; GPU setup has a median of 6.719 ms, including allocation of both top-level device arrays, initial input upload and workspace construction. Adding the GPU setup median directly to GPU Transfer solve time would double-count the initial uploads. The warmed setup measurement does not characterize cold CUDA-context startup or compilation.
+
+The difference between GPU Transfer and GPU Resident solve medians at $N=2047$ is 7.143 ms, an estimate of additional overhead rather than a direct transfer profile. At $N=511$, the transfer-inclusive median is 0.087 ms lower than the resident median; this small reversal is consistent with timing variability and does not establish that transfers accelerate the solver.
+
+The M2.4.5 GPU Resident single-cycle median at $N=2047$ is 1.399 ms. Seven times that median is 9.795 ms, versus the measured complete-solve median of 13.070 ms. The difference of approximately 3.276 ms illustrates additional complete-solve costs, including initial and seven subsequent residual checks, norm reductions and host control. However, M2.4.5 uses a random source and independent single-cycle timing, whereas M2.4.6 uses a constant source and repeated cycles. The difference cannot isolate convergence-check overhead. Resident speedup relative to the fastest CPU is 18.70 for one V-cycle and 17.48 for the complete solve at this grid size: substantial large-grid acceleration is retained at solver level.
+
+## M2.4.6 conclusions
+
+The GPU-resident solver meets the same stopping criterion as the CPU implementations, passes independent discrete-reference tests and delivers substantial acceleration at large grids. Keeping the full iteration on the GPU amortizes data transfers over all cycles. The CPU implementations remain useful for smaller problems and as numerical references.
+
+# Phase 2 synthesis and conclusions
+
+Phase 2 progressively optimized the validated matrix-free multigrid algorithm without changing its mathematical formulation. CPU profiling identified repeated allocations, residual evaluation, grid transfers and smoothing as substantial costs. Threading benefited sufficiently large grids but introduced scheduling costs on coarse grids; adaptive smoothing and reusable workspace improved the CPU implementation. CUDA component validation, launch experiments and integration then enabled a complete device-resident V-cycle and iterative solver.
+
+The final experiment provides a controlled comparison of cumulative improvements on the same system, source, initial condition and stopping criterion. The original CPU algorithm is remeasured in this experiment rather than combining timings from earlier runs with different Julia versions or experimental conditions.
+
+| Implementation at $N=2047$ | Median solve (ms) | Speedup vs. baseline |
+|:--|--:|--:|
+| CPU Baseline | 679.436 | 1.00 |
+| CPU Workspace | 372.077 | 1.83 |
+| CPU Combined | 228.468 | 2.97 |
+| GPU Resident | 13.070 | 51.98 |
+| GPU Transfer | 20.214 | 33.61 |
+
+The major numerical result is that all five implementations reach the same tolerance in seven V-cycles from $N=7$ through $N=2047$, with no observed warm-up solution difference. The major computational result is a nearly 52-fold speedup relative to the original CPU implementation and 17.48-fold speedup relative to the fastest tested CPU method at the largest grid. The experimental objectives of Phase 2 are met.
+
+These conclusions are specific to the model Poisson problem, tested grids, double precision, available hardware and software, and measured configurations. Residual convergence does not imply equivalent continuum solution error; no new discretization-error study is claimed. The experiment does not establish optimal GPU launch geometry or CPU thread count. Raw full-solver repetitions and hardware counters are unavailable, so small timing differences should not be overinterpreted.
+
+Future work includes a problem-size-aware CPU/GPU backend selector, separate instrumentation of convergence reductions and kernel-launch latency, GPU hardware-counter profiling, experiments beyond $N=2047$, and mixed precision with independently justified stopping and accuracy requirements. These are extensions, not prerequisites for the present validated solver.
 
 # Revised Phase 2 roadmap
 
@@ -1226,11 +1331,11 @@ The GPU-resident workspace and complete V-cycle deliver numerical agreement with
 | M2.4.3 | Fused residual, restriction and prolongation CUDA kernels | Implementation and validation complete |
 | M2.4.4 | Comparative GPU component benchmarking and launch tuning | Experiments and analysis complete |
 | M2.4.5 | Complete GPU-resident multigrid V-cycle | Experiments and analysis complete |
-| M2.4.6 | Complete GPU multigrid solver and convergence benchmarking | Planned |
-| M2.6 | Comparative numerical and performance analysis | Planned |
-| M2.7 | Final report and reproducibility review | Planned |
+| M2.4.6 | Complete GPU multigrid solver and convergence benchmarking | Experiments and analysis complete |
+| M2.6 | Comparative numerical and performance analysis | Complete; integrated into Phase 2 synthesis |
+| M2.7 | Final report and reproducibility review | Phase 2 text complete; rendering and final integrated report pending |
 
-For each implementation, the main comparison metrics will be the relative residual, number of V-cycles, numerical agreement with the reference solution, median solve time, median V-cycle time, and relevant allocation measurements. Speedup will be defined as the baseline sequential CPU median runtime divided by the median runtime of the comparison implementation on the same problem with equivalent accuracy requirements. Comparisons against an optimized sequential version will also help separate memory-management improvements from parallel speedup.
+For each implementation, the main comparison metrics are the relative residual, number of V-cycles, numerical agreement with the reference solution, median solve time, median V-cycle time, and relevant allocation measurements. Speedup is defined as the baseline sequential CPU median runtime divided by the median runtime of the comparison implementation on the same problem with equivalent accuracy requirements. Comparisons against optimized CPU versions also help separate memory-management improvements from parallel speedup.
 
 # Reproducibility
 
@@ -1386,6 +1491,22 @@ python3 docs/plot_m245.py
 ```
 
 The archived CSV contains 50 aggregate observations. The five static plots can be regenerated without CUDA using Python, pandas, NumPy and Matplotlib. The report table is static and must be updated if new benchmark data replace the archive.
+
+For M2.4.6, from `project/`:
+
+```bash
+julia --project=.. --threads=16 tests/test_solver_gpu.jl
+julia --project=.. --threads=16 benchmarks/benchmark_solver_gpu.jl
+python3 docs/plot_m246.py
+```
+
+The archived `docs/data/m246_solver_gpu_t16.csv` contains 50 aggregate observations. The static figures regenerate with Matplotlib without GPU access. Fresh measurements are written to `results/`; update the archived CSV and static report tables together if replacing the experiment. The reported full regression run can be reproduced with:
+
+```bash
+for test in tests/test_*.jl tests/validate_solver.jl; do
+    julia --project=.. --threads=16 "$test" || exit 1
+done
+```
 
 To render this report from `project/` using Quarto:
 
