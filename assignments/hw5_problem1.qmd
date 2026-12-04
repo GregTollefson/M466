@@ -1,0 +1,159 @@
+---
+title: "Math 466/666 — Homework 5"
+subtitle: "Problem 1: Numerical Quadrature"
+format:
+  html:
+    embed-resources: true
+  pdf: default
+number-sections: false
+---
+
+## (i) Composite midpoint rule
+
+The integral under consideration is
+
+$$I=\int_{-1}^{1}\frac{1}{1+(x-1)^2}\,dx=\arctan(2)\approx 1.1071487177940904.$$
+
+The composite midpoint rule divides $[a,b]$ into $n$ equally spaced subintervals of width $h=(b-a)/n$. With $x_j=a+jh$, the approximation and absolute error are
+
+$$M_n=h\sum_{j=0}^{n-1} f\left(\frac{x_j+x_{j+1}}{2}\right),\qquad E_n=|M_n-I|.$$
+
+The supplied Julia implementation was used with $a=-1$, $b=1$ and $n=2^m$, for $m=2,\ldots,12$. The error decreases by approximately a factor of four whenever the number of subintervals doubles.
+
+The following table reconstructs the errors from the reported Julia log-error vector. The midpoint approximations are reconstructed as $I+E_n$ (the midpoint error is positive for these sample sizes); they are not a transcription of the original part (i) output.
+
+| n | $M_n$ (reconstructed) | $E_n$ |
+|---:|---:|---:|
+| 4 | 1.108787109590553 | 1.6383917965e-03 |
+| 8 | 1.107564293367483 | 4.1557557339e-04 |
+| 16 | 1.107252816142887 | 1.0409834880e-04 |
+| 32 | 1.107174755188942 | 2.6037394852e-05 |
+| 64 | 1.107155227943739 | 6.5101496483e-06 |
+| 128 | 1.107150345381568 | 1.6275874775e-06 |
+| 256 | 1.107149124694089 | 4.0689999858e-07 |
+| 512 | 1.107148819519286 | 1.0172519538e-07 |
+| 1024 | 1.107148743225400 | 2.5431309947e-08 |
+| 2048 | 1.107148724151916 | 6.3578260434e-09 |
+| 4096 | 1.107148719383545 | 1.5894550121e-09 |
+
+## (ii) Log-log convergence
+
+The midpoint rule is a second-order method, so $E_n=O(n^{-2})$. Writing $E_n\approx Cn^{-2}$ and taking base-2 logarithms gives
+
+$$\log_2 E_n\approx \log_2 C-2\log_2 n.$$
+
+The log-log plot is approximately linear, with slope close to $-2$, consistent with second-order convergence.
+
+![Midpoint convergence and least squares fit.](figures/midpoint_convergence.png){width=90%}
+
+## (iii) Least squares fit
+
+The Vandermonde matrix and data vector are
+
+$$V=\begin{bmatrix}1&2\\1&3\\\vdots&\vdots\\1&12\end{bmatrix},\qquad Y=\begin{bmatrix}\log_2 E_4\\\log_2 E_8\\\vdots\\\log_2 E_{4096}\end{bmatrix}.$$
+
+The Julia operation `w = V \ Y` solves the overdetermined least squares problem $\min_w\|Vw-Y\|_2$. The computed coefficients are
+
+$$w_1=-5.240552332920,\qquad w_2=-1.998709904162.$$
+
+The fitted slope differs from $-2$ by $1.2900958384\times10^{-3}$, or approximately $0.0645\%$ relative to the theoretical slope. This supports the expected second-order convergence.
+
+## (iv) Prediction of the required number of subintervals
+
+Using the fitted model $\log_2 E_n\approx w_1+w_2\log_2 n$, set the predicted error equal to the tolerance $\tau=10^{-13}$ and solve for $n$:
+
+$$n=2^{(\log_2\tau-w_1)/w_2}.$$
+
+The computed real-valued prediction is $518686.165231$. Rounding up gives $n_{\mathrm{pred}}=518687$, with predicted error $9.9999678330\times10^{-14}$.
+
+## (v) Verification of the prediction
+
+| Quantity | Julia result (Float64) |
+|---|---:|
+| Predicted subintervals | 518687 |
+| Midpoint approximation | 1.1071487177942121 |
+| Exact integral (rounded) | 1.1071487177940904 |
+| Actual computed error | 1.2168044350e-13 |
+| Error/tolerance | 1.2168044350 |
+
+The computed error exceeds the tolerance by approximately 21.68%. The least squares model is an approximation extrapolated beyond the original data range. Furthermore, rounding errors accumulated during the midpoint calculation become significant at this tolerance. The high-precision investigation in part (vi) indicates that rounding error, rather than an insufficient predicted number of subintervals, is responsible for the failure in Float64.
+
+## (vi) Integer bisection
+
+Define $g(n)=E_n-10^{-13}$. Integer bisection maintains a lower bound that fails the tolerance and an upper bound that satisfies it. The integer midpoint is tested, and the corresponding bound is updated until the bounds differ by one.
+
+The original Float64 calculation terminated after 19 iterations at $n=538458$. However, the computed errors were not monotonic. For example, increasing $n$ from 538947 to 542999 increased the computed error from $3.7747582837\times10^{-14}$ to $9.7921670772\times10^{-14}$. Thus the result cannot reliably identify the minimum.
+
+The computation was repeated using 128-bit BigFloat arithmetic. The initial bracket was adjusted to $[259343,1037374]$ and the algorithm terminated after 20 iterations.
+
+| Quantity | Float64 | BigFloat (128 bits) |
+|---|---:|---:|
+| Iterations | 19 | 20 |
+| Returned n | 538458 | 516398 |
+| Error at n | 9.7033492352e-14 | 9.9999914599e-14 |
+| Error at n-1 | 1.1368683772e-13 | 1.0000030190e-13 |
+
+![Errors at sampled bisection points for both arithmetic precisions.](figures/bisection_precision.png){width=90%}
+
+The high-precision results are consistent with monotonic convergence near the threshold. Integer bisection identifies the minimum under the monotonicity assumption; the numerical results support this assumption but are not a proof of global monotonicity.
+
+### Independent theoretical check
+
+The leading composite midpoint error term is
+
+$$I-M_n=\frac{h^2}{24}[f'(b)-f'(a)]+O(h^4).$$
+
+For the given integrand,
+
+$$f'(x)=\frac{-2(x-1)}{[1+(x-1)^2]^2},\qquad f'(1)=0,\qquad f'(-1)=\frac4{25}.$$
+
+Substituting $h=2/n$ gives
+
+$$E_n\approx\frac{2}{75n^2}.$$
+
+Equating the leading term to $10^{-13}$ yields $n\approx516397.779494$, consistent with the BigFloat result $n=516398$. The original least squares prediction was therefore conservative relative to the high-precision threshold.
+
+## (vii) Gauss–Legendre quadrature
+
+The Golub–Welsch algorithm was used to compute the nodes and weights of the Gauss–Legendre rule
+
+$$G_n=\sum_{i=1}^n w_i f(x_i).$$
+
+The symmetric tridiagonal Jacobi matrix has zero diagonal entries and off-diagonal entries $\beta_k=k/\sqrt{4k^2-1}$ for $k=1,\ldots,n-1$. Its eigenvalues are the quadrature nodes, and if $Q$ is the orthonormal eigenvector matrix, the weights are $w_i=2Q_{1i}^2$.
+
+An $n$-node Gauss–Legendre rule is exact for polynomials of degree at most $2n-1$. For the analytic integrand in this problem, the error decreases geometrically in an overall sense, although individual errors need not decrease monotonically.
+
+| n | $G_n$ | Absolute error |
+|---:|---:|---:|
+| 1 | 1.000000000000000 | 1.0714871779e-01 |
+| 2 | 1.135135135135135 | 2.7986417341e-02 |
+| 3 | 1.107033639143731 | 1.1507865036e-04 |
+| 4 | 1.106739982416142 | 4.0873537795e-04 |
+| 5 | 1.107173998161077 | 2.5280366987e-05 |
+| 6 | 1.107153218982595 | 4.5011885050e-06 |
+| 7 | 1.107148094272733 | 6.2352135743e-07 |
+| 8 | 1.107148688256683 | 2.9537407853e-08 |
+| 9 | 1.107148728469508 | 1.0675417217e-08 |
+| 10 | 1.107148717613281 | 1.8080981157e-10 |
+| 11 | 1.107148717650681 | 1.4340972854e-10 |
+| 12 | 1.107148717804825 | 1.0734302336e-11 |
+| 13 | 1.107148717795544 | 1.4535039838e-12 |
+| 14 | 1.107148717793854 | 2.3603341504e-13 |
+| 15 | 1.107148717794083 | 7.7715611724e-15 |
+
+![Gauss–Legendre convergence on a semi-log scale.](figures/gauss_convergence.png){width=90%}
+
+The first tested node count satisfying the tolerance is $n=15$, with error $7.7715611724\times10^{-15}$.
+
+| Method | Function evaluations | Absolute error |
+|---|---:|---:|
+| Composite midpoint (BigFloat) | 516398 | 9.9999914599e-14 |
+| Gauss–Legendre (Float64) | 15 | 7.7715611724e-15 |
+
+![Comparison of function evaluations required to reach the tolerance.](figures/quadrature_comparison.png){width=90%}
+
+The reduction factor is $516398/15\approx34426.53$. This demonstrates the advantage of Gaussian quadrature for analytic integrands compared with the second-order algebraic convergence of the composite midpoint rule. The reduction in function evaluations is not a measured runtime speedup, since the Gaussian method also requires an eigendecomposition.
+
+## Conclusion
+
+The midpoint convergence experiment confirms the theoretical second-order rate. At stringent tolerances, floating-point rounding can disrupt the error behavior required by bisection; higher precision restores agreement with the theoretical error estimate. Gauss–Legendre quadrature reaches the same tolerance with only 15 nodes, demonstrating the substantial efficiency of high-order quadrature for this integrand.
